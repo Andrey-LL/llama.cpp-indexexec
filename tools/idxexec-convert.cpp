@@ -1,0 +1,669 @@
+#include <ggml.h>
+#include <gguf.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct TensorSpec {
+    int64_t id = -1;
+    ggml_type source_type = GGML_TYPE_COUNT;
+    ggml_type target_type = GGML_TYPE_COUNT;
+    uint64_t n = 0;
+    uint64_t k = 0;
+    uint64_t experts = 0;
+    uint64_t source_bytes = 0;
+    uint64_t source_offset = 0;
+    uint64_t source_codes_bytes = 0;
+    uint64_t target_codes_bytes = 0;
+    uint64_t target_scales_bytes = 0;
+    std::array<int8_t, 4> tq2_map{};
+    bool has_tq2_map = false;
+};
+
+struct gguf_deleter {
+    void operator()(gguf_context * ctx) const { gguf_free(ctx); }
+};
+
+bool mul_u64(uint64_t a, uint64_t b, uint64_t * result) {
+    if (!result || (b != 0 && a > UINT64_MAX / b)) return false;
+    *result = a * b;
+    return true;
+}
+
+constexpr uint64_t kBlockItems = 256;
+constexpr uint64_t kTileOutputs = 32;
+
+uint16_t read_u16(const uint8_t * p) {
+    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+}
+
+bool float_to_half_exact(float value, uint16_t * result) {
+    if (!result) return false;
+    const ggml_fp16_t half = ggml_fp32_to_fp16(value);
+    const float round_trip = ggml_fp16_to_fp32(half);
+    if (std::memcmp(&value, &round_trip, sizeof(value)) != 0) return false;
+    *result = uint16_t(half);
+    return true;
+}
+
+bool decode_source_trit(const TensorSpec & spec, const uint8_t * source,
+        size_t expert, size_t output, size_t input, const int8_t tq2_map[4],
+        int8_t * trit) {
+    if (!source || !trit || input >= spec.k || expert >= spec.experts || output >= spec.n) return false;
+    const size_t row_bytes = ggml_row_size(spec.source_type, int64_t(spec.k));
+    const uint8_t * row = source + (expert * size_t(spec.n) + output) * row_bytes;
+    switch (spec.source_type) {
+        case GGML_TYPE_TQ1_0: {
+            const size_t within = input % 256;
+            const uint8_t * block = row + (input / 256) * 54;
+            size_t digit, byte_index;
+            if (within < 160) {
+                digit = within / 32;
+                byte_index = within % 32;
+            } else if (within < 240) {
+                digit = (within - 160) / 16;
+                byte_index = 32 + (within - 160) % 16;
+            } else {
+                digit = (within - 240) / 4;
+                byte_index = 48 + (within - 240) % 4;
+            }
+            static constexpr uint8_t pow3[5] = {1, 3, 9, 27, 81};
+            const uint8_t code = block[byte_index];
+            const uint8_t q = uint8_t(code * pow3[digit]);
+            *trit = int8_t((uint16_t(q) * 3u >> 8) - 1);
+            return true;
+        }
+        case GGML_TYPE_TQ2_0: {
+            if (!tq2_map) return false;
+            const size_t within = input % 256;
+            const uint8_t * block = row + (input / 256) * 66;
+            const uint8_t code = uint8_t((block[(within / 128) * 32 + (within % 32)] >>
+                    ((within / 32 % 4) * 2)) & 3u);
+            *trit = tq2_map[code];
+            return true;
+        }
+        case GGML_TYPE_STQ1_0: {
+            static constexpr uint8_t codebook[32] = {
+                0xA9,0x89,0x29,0x09,0xA6,0x86,0x26,0x06,
+                0x9A,0x92,0x1A,0x12,0x6A,0x62,0x4A,0x42,
+                0x01,0x21,0x81,0xA1,0x04,0x24,0x84,0xA4,
+                0x10,0x18,0x90,0x98,0x40,0x48,0x60,0x68,
+            };
+            const uint8_t * block = row + (input / 256) * 42;
+            const size_t within = input % 256;
+            const size_t group = (within / 64) * 16 + within % 16;
+            const size_t lane = (within % 64) / 16;
+            const size_t nibble = (block[group / 2] >> (4 * (group & 1))) & 15u;
+            const size_t state = nibble | (((block[32 + group / 8] >> (group & 7)) & 1u) << 4);
+            *trit = int8_t(int((codebook[state] >> (2 * lane)) & 3u) - 1);
+            return true;
+        }
+        case GGML_TYPE_I2_S: {
+            const size_t block = input / 128;
+            const size_t lane = input % 32;
+            const size_t interleave = input / 32 % 4;
+            const size_t offset = block * 32 + lane;
+            const uint8_t code = uint8_t((row[offset] >> (6 - 2 * interleave)) & 3u);
+            static constexpr int8_t map[4] = {-1, 0, 1, 0};
+            *trit = map[code];
+            return true;
+        }
+        case GGML_TYPE_I2_V_4: {
+            const size_t quartet = input / 4;
+            const size_t offset = (quartet / 4) * size_t(spec.n) * 4 + output * 4 + quartet % 4;
+            uint32_t code = source[expert * (size_t(spec.k / 16) * size_t(spec.n) * 4) + offset];
+            if (code >= 81) return false;
+            for (size_t i = 0; i < (input & 3u); ++i) code /= 3;
+            *trit = int8_t(int(code % 3) - 1);
+            return true;
+        }
+        case GGML_TYPE_IDXEXEC_RESERVED_152: {
+            const size_t tiles = size_t(spec.n / 32);
+            const size_t quartet = input / 4;
+            const size_t lane = output % 32;
+            const size_t offset = expert * tiles * size_t(spec.k / 4) * 32 +
+                    (output / 32) * size_t(spec.k / 4) * 32 + quartet * 32 + lane;
+            const uint8_t packed = source[offset];
+            const uint8_t pair = uint8_t((packed >> ((input / 2 % 2) * 4)) & 15u);
+            const int digit = (input & 1u) ? int(pair / 3u) : int(pair % 3u);
+            *trit = int8_t(digit - 1);
+            return digit <= 2;
+        }
+        default:
+            return false;
+    }
+}
+
+bool read_source_scale_bits(const TensorSpec & spec, const uint8_t * source,
+        size_t expert, size_t output, size_t group, uint16_t * bits) {
+    if (!source || !bits || group >= spec.k / 256) return false;
+    const size_t row_bytes = ggml_row_size(spec.source_type, int64_t(spec.k));
+    const uint8_t * row = source + (expert * size_t(spec.n) + output) * row_bytes;
+    switch (spec.source_type) {
+        case GGML_TYPE_TQ1_0:
+            *bits = read_u16(row + group * 54 + 52); return true;
+        case GGML_TYPE_TQ2_0:
+            *bits = read_u16(row + group * 66 + 64); return true;
+        case GGML_TYPE_STQ1_0:
+            *bits = read_u16(row + group * 42 + 40); return true;
+        case GGML_TYPE_I2_S: {
+            float scale = 0.0f;
+            std::memcpy(&scale, source + size_t(spec.source_bytes) - 32, sizeof(scale));
+            if (!std::isfinite(scale) || scale < 0.0f) return false;
+            return float_to_half_exact(scale, bits);
+        }
+        case GGML_TYPE_I2_V_4:
+            *bits = 0x3c00; return true;
+        case GGML_TYPE_IDXEXEC_RESERVED_152: {
+            const size_t tiles = size_t(spec.n / 32);
+            const size_t code_bytes = size_t(spec.experts) * tiles * size_t(spec.k / 4) * 32;
+            const size_t offset = code_bytes + expert * tiles * size_t(spec.k / 256) * 64 +
+                    (output / 32) * size_t(spec.k / 256) * 64 + group * 64 + (output % 32) * 2;
+            if (offset + 2 > spec.source_bytes) return false;
+            *bits = read_u16(source + offset);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool is_row_lookup_tensor(const char * raw_name) {
+    if (!raw_name) return false;
+    std::string name(raw_name);
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+        return char(std::tolower(c));
+    });
+    // Token/position embedding matrices are consumed by GET_ROWS, not matmul.
+    // Keep their source GGML type so the ordinary row decoder remains valid.
+    static constexpr const char * patterns[] = {
+        "token_embd.weight", "tok_embd.weight", "tok_embeddings.weight",
+        "embed_tokens.weight", "word_embeddings.weight", "token_embedding.weight",
+        "token_embeddings.weight", "position_embd.weight", "position_embeddings.weight",
+        "wte.weight", ".wpe.weight",
+    };
+    return std::any_of(std::begin(patterns), std::end(patterns), [&](const char * pattern) {
+        return name.find(pattern) != std::string::npos;
+    });
+}
+
+bool make_tensor_spec(const gguf_context * gguf, int64_t tensor_id,
+        size_t data_offset, const int8_t tq2_map[4], TensorSpec * spec) {
+    if (!gguf || !spec) return false;
+    const ggml_type source_type = gguf_get_tensor_type(gguf, tensor_id);
+    const bool structural = source_type == GGML_TYPE_STQ1_0;
+    const bool tq1 = source_type == GGML_TYPE_TQ1_0;
+    const bool tq2 = source_type == GGML_TYPE_TQ2_0 && tq2_map != nullptr;
+    const bool pair_v6 = source_type == GGML_TYPE_IDXEXEC_RESERVED_152;
+    const bool i2_s = source_type == GGML_TYPE_I2_S;
+    const bool i2_v4 = source_type == GGML_TYPE_I2_V_4;
+    if (!structural && !tq1 && !tq2 && !pair_v6 && !i2_s && !i2_v4) return false;
+
+    const int64_t * ne = gguf_get_tensor_ne(gguf, tensor_id);
+    if (!ne || ne[0] <= 0 || ne[1] <= 0 || ne[2] <= 0 || ne[3] != 1 ||
+        ne[0] % 256 != 0) return false;
+
+    const uint64_t n = uint64_t(ne[1]);
+    const uint64_t k = uint64_t(ne[0]);
+    const uint64_t experts = uint64_t(ne[2]);
+    if (pair_v6 && n % 32 != 0) return false;
+    const size_t source_bytes = gguf_get_tensor_size(gguf, tensor_id);
+    const size_t row_bytes = ggml_row_size(source_type, ne[0]);
+    uint64_t expected_bytes = 0;
+    if (row_bytes == 0 || !mul_u64(n, row_bytes, &expected_bytes) ||
+        !mul_u64(expected_bytes, experts, &expected_bytes) ||
+        (i2_s ? (expected_bytes > UINT64_MAX - 32 || expected_bytes + 32 != source_bytes)
+              : expected_bytes != source_bytes)) return false;
+    const uint64_t tensor_offset = gguf_get_tensor_offset(gguf, tensor_id);
+    if (tensor_offset > UINT64_MAX - data_offset) return false;
+
+    TensorSpec value{};
+    value.id = tensor_id;
+    value.source_type = source_type;
+    value.target_type = structural ? GGML_TYPE_IDXEXEC_STRUCT32 : GGML_TYPE_IDXEXEC_MASK32;
+    value.n = n;
+    value.k = k;
+    value.experts = experts;
+    value.source_bytes = source_bytes;
+    value.source_offset = uint64_t(data_offset) + tensor_offset;
+    if (tq2) {
+        std::copy(tq2_map, tq2_map + 4, value.tq2_map.begin());
+        value.has_tq2_map = true;
+    }
+
+    uint64_t tiles = n / kTileOutputs + (n % kTileOutputs != 0);
+    uint64_t tile_count = 0;
+    uint64_t source_codes_bytes = 0;
+    uint64_t source_scales_bytes = 0;
+    if (pair_v6) {
+        uint64_t x = 0;
+        if (n % 32 != 0 || !mul_u64(experts, tiles, &tile_count) ||
+            !mul_u64(tile_count, k / 4, &x) || !mul_u64(x, 32, &source_codes_bytes) ||
+            !mul_u64(tile_count, k / 256, &source_scales_bytes) ||
+            !mul_u64(source_scales_bytes, 64, &source_scales_bytes) ||
+            source_codes_bytes > source_bytes ||
+            source_scales_bytes != source_bytes - source_codes_bytes) return false;
+    }
+    uint64_t target_codes_bytes = 0, target_scales_bytes = 0;
+        if (!mul_u64(experts, tiles, &tile_count) ||
+        !mul_u64(tile_count, k / 4, &target_codes_bytes) ||
+        !mul_u64(target_codes_bytes, 32, &target_codes_bytes) ||
+        !mul_u64(tile_count, k / 256, &target_scales_bytes) ||
+        !mul_u64(target_scales_bytes, 64, &target_scales_bytes) ||
+        target_codes_bytes > SIZE_MAX || target_scales_bytes > SIZE_MAX - target_codes_bytes) return false;
+    value.source_codes_bytes = source_codes_bytes;
+    value.target_codes_bytes = target_codes_bytes;
+    value.target_scales_bytes = target_scales_bytes;
+
+    *spec = value;
+    return true;
+}
+
+bool seek_read(std::ifstream & input, uint64_t offset, void * data, size_t bytes) {
+    if (offset > uint64_t(std::numeric_limits<std::streamoff>::max()) ||
+        bytes > size_t(std::numeric_limits<std::streamsize>::max())) return false;
+    input.clear();
+    input.seekg(std::streamoff(offset));
+    input.read(static_cast<char *>(data), std::streamsize(bytes));
+    return input.good();
+}
+
+bool write_zeros(std::fstream & output, uint64_t count) {
+    static constexpr std::array<char, 4096> zeros{};
+    while (count != 0) {
+        const size_t chunk = size_t(std::min<uint64_t>(count, zeros.size()));
+        output.write(zeros.data(), std::streamsize(chunk));
+        if (!output.good()) return false;
+        count -= chunk;
+    }
+    return true;
+}
+
+bool files_equal(const std::filesystem::path & lhs, const std::filesystem::path & rhs) {
+    std::error_code ec;
+    const uint64_t lhs_size = std::filesystem::file_size(lhs, ec);
+    if (ec) return false;
+    const uint64_t rhs_size = std::filesystem::file_size(rhs, ec);
+    if (ec || lhs_size != rhs_size) return false;
+    std::ifstream a(lhs, std::ios::binary), b(rhs, std::ios::binary);
+    if (!a || !b) return false;
+    std::array<char, 1 << 16> a_buffer{}, b_buffer{};
+    uint64_t remaining = lhs_size;
+    while (remaining != 0) {
+        const size_t count = size_t(std::min<uint64_t>(remaining, a_buffer.size()));
+        a.read(a_buffer.data(), std::streamsize(count));
+        b.read(b_buffer.data(), std::streamsize(count));
+        if (!a.good() || !b.good() ||
+            std::memcmp(a_buffer.data(), b_buffer.data(), count) != 0) return false;
+        remaining -= count;
+    }
+    return true;
+}
+
+bool append_source_tensor(std::ifstream & input, std::fstream & output,
+        const TensorSpec & spec) {
+    if (spec.source_bytes > uint64_t(std::numeric_limits<std::streamsize>::max())) return false;
+    std::vector<uint8_t> data;
+    try {
+        data.resize(size_t(spec.source_bytes));
+    } catch (...) {
+        return false;
+    }
+    if (!seek_read(input, spec.source_offset, data.data(), data.size())) return false;
+    output.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size()));
+    return output.good();
+}
+
+bool append_converted_tensor(std::ifstream & input, std::fstream & output,
+        const TensorSpec & spec, size_t expected_bytes) {
+    if (spec.source_bytes > SIZE_MAX ||
+        spec.source_bytes > uint64_t(std::numeric_limits<std::streamsize>::max()) ||
+        spec.target_codes_bytes > uint64_t(std::numeric_limits<std::streamsize>::max()) ||
+        spec.target_scales_bytes > uint64_t(std::numeric_limits<std::streamsize>::max()) ||
+        spec.target_codes_bytes + spec.target_scales_bytes != expected_bytes) return false;
+    std::vector<uint8_t> source;
+    std::vector<uint8_t> codes;
+    std::vector<uint8_t> scales;
+    try {
+        source.resize(size_t(spec.source_bytes));
+        codes.resize(size_t(spec.target_codes_bytes));
+        scales.resize(size_t(spec.target_scales_bytes));
+    } catch (...) {
+        return false;
+    }
+    if (!seek_read(input, spec.source_offset, source.data(), source.size())) return false;
+    const size_t tiles = size_t(spec.n / 32 + (spec.n % 32 != 0));
+    const size_t quartets = size_t(spec.k / 4);
+    const size_t groups = size_t(spec.k / 256);
+    const bool structural = spec.target_type == GGML_TYPE_IDXEXEC_STRUCT32;
+    for (size_t expert = 0; expert < size_t(spec.experts); ++expert) {
+        for (size_t tile = 0; tile < tiles; ++tile) {
+            for (size_t lane = 0; lane < 32; ++lane) {
+                const size_t output_index = tile * 32 + lane;
+                if (output_index >= size_t(spec.n)) continue;
+                for (size_t quartet = 0; quartet < quartets; ++quartet) {
+                    int8_t values[4]{};
+                    uint8_t packed = 0;
+                    for (size_t item = 0; item < 4; ++item) {
+                        const size_t source_input = structural
+                                ? (quartet / 16) * 64 + quartet % 16 + item * 16
+                                : quartet * 4 + item;
+                        if (!decode_source_trit(spec, source.data(), expert, output_index,
+                                    source_input,
+                                    spec.has_tq2_map ? spec.tq2_map.data() : nullptr,
+                                    &values[item])) return false;
+                    }
+                    if (structural) {
+                        size_t zero = 4;
+                        uint32_t signs[3]{};
+                        size_t count = 0;
+                        for (size_t i = 0; i < 4; ++i) {
+                            if (values[i] == 0) {
+                                if (zero != 4) return false;
+                                zero = i;
+                            } else if (values[i] == -1 || values[i] == 1) {
+                                if (count >= 3) return false;
+                                signs[count++] = uint32_t(values[i] > 0);
+                            } else {
+                                return false;
+                            }
+                        }
+                        if (zero == 4 || count != 3) return false;
+                        const uint32_t canonical = uint32_t(zero) * 4u +
+                                ((signs[1] ^ signs[0]) << 1) + (signs[2] ^ signs[0]);
+                        packed = uint8_t(canonical | (signs[0] ? 0u : 16u));
+                    } else {
+                        uint8_t positive = 0, negative = 0;
+                        for (size_t i = 0; i < 4; ++i) {
+                            if (values[i] == 1) positive |= uint8_t(1u << i);
+                            else if (values[i] == -1) negative |= uint8_t(1u << i);
+                            else if (values[i] != 0) return false;
+                        }
+                        packed = uint8_t(positive | (negative << 4));
+                    }
+                    const size_t code_offset =
+                            ((expert * tiles + tile) * quartets + quartet) * 32 + lane;
+                    codes[code_offset] = packed;
+                }
+                for (size_t group = 0; group < groups; ++group) {
+                    uint16_t scale_bits = 0;
+                    if (!read_source_scale_bits(spec, source.data(), expert,
+                                output_index, group, &scale_bits)) return false;
+                    const size_t scale_offset =
+                            ((expert * tiles + tile) * groups + group) * 64 + lane * 2;
+                    std::memcpy(scales.data() + scale_offset, &scale_bits, sizeof(scale_bits));
+                }
+            }
+        }
+    }
+    output.write(reinterpret_cast<const char *>(codes.data()), std::streamsize(codes.size()));
+    output.write(reinterpret_cast<const char *>(scales.data()), std::streamsize(scales.size()));
+    return output.good();
+}
+
+bool i2_s_scale_is_exact_f16(std::ifstream & input, const TensorSpec & spec) {
+    if (spec.source_bytes < 32 || spec.source_offset > UINT64_MAX - spec.source_bytes) {
+        return false;
+    }
+    float scale = 0.0f;
+    if (!seek_read(input, spec.source_offset + spec.source_bytes - 32,
+                &scale, sizeof(scale)) || !std::isfinite(scale) || scale < 0.0f) {
+        return false;
+    }
+    const ggml_fp16_t half = ggml_fp32_to_fp16(scale);
+    const float round_trip = ggml_fp16_to_fp32(half);
+    return std::memcmp(&scale, &round_trip, sizeof(scale)) == 0;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    const bool verify_only = argc >= 2 && std::strcmp(argv[1], "--verify") == 0;
+    const int arg_offset = verify_only ? 1 : 0;
+    const int effective_argc = argc - arg_offset;
+    int8_t tq2_map[4]{};
+    const int8_t * tq2_map_ptr = nullptr;
+    if (effective_argc == 2 && std::strcmp(argv[1 + arg_offset], "--help") == 0) {
+        std::printf("usage: llama-idxexec-convert INPUT.gguf OUTPUT.gguf [--tq2-code-map n0p0]\n"
+                    "Converts supported TQ1_0, TQ2_0, legacy Pair-v6, STQ1_0,\n"
+                    "I2_S, and I2_V_4 weight tensors to standalone Mask32/Struct32.\n"
+                    "I2_S scales must be exactly representable in FP16. TQ2_0 requires\n"
+                    "the model-specific ternary code map. Other tensors are copied.\n"
+                    "Verification: llama-idxexec-convert --verify INPUT.gguf OUTPUT.gguf\n");
+        return 0;
+    }
+    if (effective_argc != 3 && effective_argc != 5) {
+        std::fprintf(stderr, "usage: llama-idxexec-convert INPUT.gguf OUTPUT.gguf [--tq2-code-map n0p0]\n");
+        return 2;
+    }
+    if (effective_argc == 5) {
+        if (std::strcmp(argv[3 + arg_offset], "--tq2-code-map") != 0 ||
+            std::strlen(argv[4 + arg_offset]) != 4) {
+            std::fprintf(stderr, "TQ2_0 needs --tq2-code-map and four symbols from n0p\n");
+            return 2;
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            switch (argv[4 + arg_offset][i]) {
+                case 'n': tq2_map[i] = -1; break;
+                case '0': tq2_map[i] = 0; break;
+                case 'p': tq2_map[i] = 1; break;
+                default:
+                    std::fprintf(stderr, "invalid TQ2_0 map; use n, 0, or p for each code\n");
+                    return 2;
+            }
+        }
+        bool has_negative = false, has_zero = false, has_positive = false;
+        for (const int8_t value : tq2_map) {
+            has_negative |= value == -1;
+            has_zero |= value == 0;
+            has_positive |= value == 1;
+        }
+        if (!has_negative || !has_zero || !has_positive) {
+            std::fprintf(stderr, "TQ2_0 ternary map must contain -1, 0, and +1\n");
+            return 2;
+        }
+        tq2_map_ptr = tq2_map;
+    }
+
+    const std::filesystem::path input_path = argv[1 + arg_offset];
+    const std::filesystem::path output_path = argv[2 + arg_offset];
+    std::filesystem::path temporary_path = output_path;
+    if (verify_only) {
+        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+        temporary_path += ".idxexec-verify-" + std::to_string(nonce) + ".gguf";
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(input_path, ec) || ec ||
+        std::filesystem::absolute(input_path, ec).lexically_normal() ==
+                std::filesystem::absolute(output_path, ec).lexically_normal() || ec ||
+        (verify_only ? !std::filesystem::is_regular_file(output_path, ec)
+                     : std::filesystem::exists(output_path, ec)) || ec ||
+        std::filesystem::exists(temporary_path, ec) || ec) {
+        std::fprintf(stderr, "input/output paths must differ; output must be absent for conversion and present for verification\n");
+        return 2;
+    }
+
+    struct gguf_init_params params{};
+    params.no_alloc = true;
+    params.ctx = nullptr;
+    std::unique_ptr<gguf_context, gguf_deleter> gguf(
+            gguf_init_from_file(input_path.string().c_str(), params));
+    if (!gguf) {
+        std::fprintf(stderr, "could not read input GGUF metadata\n");
+        return 1;
+    }
+
+    const int64_t split_count_key = gguf_find_key(gguf.get(), "split.count");
+    if (split_count_key >= 0 &&
+        (gguf_get_kv_type(gguf.get(), split_count_key) != GGUF_TYPE_UINT16 ||
+         gguf_get_val_u16(gguf.get(), split_count_key) > 1)) {
+        std::fprintf(stderr,
+                "split GGUF input is not supported by this single-file converter; convert a complete single-file GGUF\n");
+        return 1;
+    }
+
+    const size_t input_data_offset = gguf_get_data_offset(gguf.get());
+    std::vector<TensorSpec> converted;
+    std::vector<TensorSpec> all_tensors;
+    std::ifstream input(input_path, std::ios::binary);
+    if (!input) {
+        std::fprintf(stderr, "could not open input GGUF data\n");
+        return 1;
+    }
+    try {
+        all_tensors.reserve(size_t(gguf_get_n_tensors(gguf.get())));
+        converted.reserve(size_t(gguf_get_n_tensors(gguf.get())));
+    } catch (...) {
+        return 1;
+    }
+    for (int64_t i = 0; i < gguf_get_n_tensors(gguf.get()); ++i) {
+        TensorSpec spec{};
+        spec.id = i;
+        spec.source_type = gguf_get_tensor_type(gguf.get(), i);
+        spec.source_bytes = gguf_get_tensor_size(gguf.get(), i);
+        const uint64_t tensor_offset = gguf_get_tensor_offset(gguf.get(), i);
+        if (tensor_offset > UINT64_MAX - input_data_offset) return 1;
+        spec.source_offset = uint64_t(input_data_offset) + tensor_offset;
+        const char * tensor_name = gguf_get_tensor_name(gguf.get(), i);
+        if (!is_row_lookup_tensor(tensor_name) &&
+            make_tensor_spec(gguf.get(), i, input_data_offset, tq2_map_ptr, &spec)) {
+            if (spec.source_type == GGML_TYPE_I2_S &&
+                !i2_s_scale_is_exact_f16(input, spec)) {
+                std::fprintf(stderr,
+                        "preserving I2_S tensor %s: tensor scale is not exactly representable in FP16\n",
+                        tensor_name);
+            } else {
+                converted.push_back(spec);
+            }
+        }
+        all_tensors.push_back(spec);
+    }
+    if (converted.empty()) {
+        std::fprintf(stderr, "no convertible ternary matrix tensors found\n");
+        return 1;
+    }
+
+    for (const auto & spec : converted) {
+        gguf_set_tensor_type(gguf.get(), gguf_get_tensor_name(gguf.get(), spec.id),
+                spec.target_type);
+    }
+    if (!gguf_write_to_file(gguf.get(), temporary_path.string().c_str(), true)) {
+        std::filesystem::remove(temporary_path, ec);
+        return 1;
+    }
+
+    // The source context retains its original data offset. Changing tensor
+    // types changes the serialized header and all following tensor offsets,
+    // so re-read the metadata-only output and use its actual layout.
+    gguf_init_params output_params{};
+    output_params.no_alloc = true;
+    output_params.ctx = nullptr;
+    std::unique_ptr<gguf_context, gguf_deleter> output_gguf(
+            gguf_init_from_file(temporary_path.string().c_str(), output_params));
+    if (!output_gguf || gguf_get_n_tensors(output_gguf.get()) != gguf_get_n_tensors(gguf.get())) {
+        std::filesystem::remove(temporary_path, ec);
+        std::fprintf(stderr, "could not read back the converted GGUF header\n");
+        return 1;
+    }
+    const size_t output_data_offset = gguf_get_data_offset(output_gguf.get());
+
+    std::fstream output(temporary_path, std::ios::binary | std::ios::in | std::ios::out);
+    if (!input || !output) {
+        output.close();
+        std::filesystem::remove(temporary_path, ec);
+        return 1;
+    }
+    if (output_data_offset > uint64_t(std::numeric_limits<std::streamoff>::max())) {
+        output.close();
+        std::filesystem::remove(temporary_path, ec);
+        std::fprintf(stderr, "output data offset exceeds stream limits\n");
+        return 1;
+    }
+    output.seekp(std::streamoff(output_data_offset));
+    if (!output.good()) {
+        output.close();
+        std::filesystem::remove(temporary_path, ec);
+        return 1;
+    }
+
+    uint64_t cursor = output_data_offset;
+    size_t converted_count = 0;
+    for (const auto & spec : all_tensors) {
+        const uint64_t tensor_offset = gguf_get_tensor_offset(output_gguf.get(), spec.id);
+        const size_t target_bytes = gguf_get_tensor_size(output_gguf.get(), spec.id);
+        if (tensor_offset > UINT64_MAX - output_data_offset) {
+            output.close();
+            std::filesystem::remove(temporary_path, ec);
+            return 1;
+        }
+        const uint64_t destination_offset = uint64_t(output_data_offset) + tensor_offset;
+        if (destination_offset < cursor || !write_zeros(output, destination_offset - cursor)) {
+            output.close();
+            std::filesystem::remove(temporary_path, ec);
+            return 1;
+        }
+        const auto converted_it = std::find_if(converted.begin(), converted.end(),
+                [&](const TensorSpec & item) { return item.id == spec.id; });
+        const bool ok = converted_it == converted.end()
+                ? append_source_tensor(input, output, spec)
+                : append_converted_tensor(input, output,
+                        *converted_it, target_bytes);
+        if (!ok) {
+            output.close();
+            std::filesystem::remove(temporary_path, ec);
+            std::fprintf(stderr, "failed while writing tensor %s\n",
+                    gguf_get_tensor_name(gguf.get(), spec.id));
+            return 1;
+        }
+        if (target_bytes > UINT64_MAX - destination_offset) {
+            output.close();
+            std::filesystem::remove(temporary_path, ec);
+            return 1;
+        }
+        cursor = destination_offset + target_bytes;
+        if (converted_it != converted.end()) ++converted_count;
+    }
+    const size_t alignment = gguf_get_alignment(output_gguf.get());
+    const uint64_t padding = (alignment - cursor % alignment) % alignment;
+    if (!write_zeros(output, padding)) {
+        output.close();
+        std::filesystem::remove(temporary_path, ec);
+        return 1;
+    }
+    output.flush();
+    if (!output.good()) {
+        output.close();
+        std::filesystem::remove(temporary_path, ec);
+        return 1;
+    }
+    output.close();
+    input.close();
+    if (verify_only) {
+        const bool same = files_equal(temporary_path, output_path);
+        std::filesystem::remove(temporary_path, ec);
+        if (!same) {
+            std::fprintf(stderr, "verification failed: output differs from deterministic conversion\n");
+            return 1;
+        }
+        std::printf("verified standalone GGUF: %zu tensors converted; output matches exact conversion\n",
+                converted_count);
+    } else {
+        std::printf("wrote standalone GGUF: %zu tensors converted; source file remains unchanged\n",
+                converted_count);
+    }
+    return 0;
+}
