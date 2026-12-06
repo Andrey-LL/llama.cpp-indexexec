@@ -388,3 +388,18 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# Verify the actual installed (or vendored) GGML package, not just leaf kernels.
+add_executable(test-indexexec-graph test-indexexec-graph.cpp)
+if (TARGET ggml::ggml)
+    target_link_libraries(test-indexexec-graph PRIVATE ggml::ggml)
+else()
+    target_link_libraries(test-indexexec-graph PRIVATE ggml)
+endif()
+target_compile_features(test-indexexec-graph PRIVATE cxx_std_17)
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test-indexexec-graph PRIVATE -ffp-contract=off -fno-fast-math)
+endif()
+add_test(NAME test-indexexec-graph COMMAND test-indexexec-graph)
+set_tests_properties(test-indexexec-graph PROPERTIES LABELS "indexexec"
+    ENVIRONMENT "GGML_CPU_INDEXEXEC_ACT_PREFILL=q8;GGML_CPU_INDEXEXEC_ACT_DECODE=q8;GGML_CPU_INDEXEXEC_Q8_PREPARE_AVX2=0;GGML_CPU_INDEXEXEC_MASK32_PAIR=0;LLAMA_CPU_GPU_MOE_EXPERT_SPLIT=0")

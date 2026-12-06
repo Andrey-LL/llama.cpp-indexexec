@@ -33,7 +33,6 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/q2lut.cuh"
-#include "ggml-cuda/tq4-kv.cuh"
 #ifdef GGML_INDEXED_EXEC_CUDA_OPERATION
 #include "ggml-cpu/ternary-operation.h"
 #endif
@@ -2174,9 +2173,7 @@ static void ggml_cuda_nemotron_moe_weighted_reduce_add(
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_CUSTOM:
-            if (ggml_cuda_tq4_custom_supported(dst)) {
-                ggml_cuda_tq4_custom(ctx, dst);
-            } else if (ggml_cuda_nemotron_moe_weighted_reduce_add_supported(dst)) {
+            if (ggml_cuda_nemotron_moe_weighted_reduce_add_supported(dst)) {
                 ggml_cuda_nemotron_moe_weighted_reduce_add(ctx, dst);
             } else {
                 return false;
@@ -5419,7 +5416,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
-    if (ggml_cuda_tq4_custom_supported(op) || ggml_cuda_nemotron_moe_weighted_reduce_add_supported(op)) {
+    if (ggml_cuda_nemotron_moe_weighted_reduce_add_supported(op)) {
         return true;
     }
 

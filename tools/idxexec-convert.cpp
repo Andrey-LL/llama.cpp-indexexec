@@ -432,18 +432,26 @@ bool i2_s_scale_is_exact_f16(std::ifstream & input, const TensorSpec & spec) {
 } // namespace
 
 int main(int argc, char ** argv) {
-    const bool verify_only = argc >= 2 && std::strcmp(argv[1], "--verify") == 0;
-    const int arg_offset = verify_only ? 1 : 0;
+    bool verify_only = false, strict_native = false;
+    int arg_offset = 0;
+    while (arg_offset + 1 < argc) {
+        const char * flag = argv[arg_offset + 1];
+        if (!verify_only && std::strcmp(flag, "--verify") == 0) verify_only = true;
+        else if (!strict_native && std::strcmp(flag, "--strict-native") == 0) strict_native = true;
+        else break;
+        ++arg_offset;
+    }
     const int effective_argc = argc - arg_offset;
     int8_t tq2_map[4]{};
     const int8_t * tq2_map_ptr = nullptr;
     if (effective_argc == 2 && std::strcmp(argv[1 + arg_offset], "--help") == 0) {
-        std::printf("usage: llama-idxexec-convert INPUT.gguf OUTPUT.gguf [--tq2-code-map n0p0]\n"
+        std::printf("usage: llama-idxexec-convert [--strict-native] INPUT.gguf OUTPUT.gguf [--tq2-code-map n0p0]\n"
                     "Converts supported TQ1_0, TQ2_0, legacy Pair-v6, STQ1_0,\n"
                     "I2_S, and I2_V_4 weight tensors to standalone Mask32/Struct32.\n"
                     "I2_S scales must be exactly representable in FP16. TQ2_0 requires\n"
                     "the model-specific ternary code map. Other tensors are copied.\n"
-                    "Verification: llama-idxexec-convert --verify INPUT.gguf OUTPUT.gguf\n");
+                    "Strict mode rejects any unconverted supported-family non-embedding tensor.\n"
+                    "Verification: llama-idxexec-convert --verify [--strict-native] INPUT.gguf OUTPUT.gguf\n");
         return 0;
     }
     if (effective_argc != 3 && effective_argc != 5) {
@@ -539,8 +547,9 @@ int main(int argc, char ** argv) {
         if (tensor_offset > UINT64_MAX - input_data_offset) return 1;
         spec.source_offset = uint64_t(input_data_offset) + tensor_offset;
         const char * tensor_name = gguf_get_tensor_name(gguf.get(), i);
-        if (!is_row_lookup_tensor(tensor_name) &&
-            make_tensor_spec(gguf.get(), i, input_data_offset, tq2_map_ptr, &spec)) {
+        const bool lookup = is_row_lookup_tensor(tensor_name);
+        bool did_convert = false;
+        if (!lookup && make_tensor_spec(gguf.get(), i, input_data_offset, tq2_map_ptr, &spec)) {
             if (spec.source_type == GGML_TYPE_I2_S &&
                 !i2_s_scale_is_exact_f16(input, spec)) {
                 std::fprintf(stderr,
@@ -548,7 +557,18 @@ int main(int argc, char ** argv) {
                         tensor_name);
             } else {
                 converted.push_back(spec);
+                did_convert = true;
             }
+        }
+        const bool source_ternary = spec.source_type == GGML_TYPE_TQ1_0 ||
+            spec.source_type == GGML_TYPE_TQ2_0 || spec.source_type == GGML_TYPE_STQ1_0 ||
+            spec.source_type == GGML_TYPE_I2_S || spec.source_type == GGML_TYPE_I2_V_4 ||
+            spec.source_type == GGML_TYPE_IDXEXEC_RESERVED_152;
+        if (strict_native && source_ternary && !lookup && !did_convert) {
+            std::fprintf(stderr,
+                "strict-native: tensor %s (type %d) cannot be converted losslessly; no output written\n",
+                tensor_name, int(spec.source_type));
+            return 1;
         }
         all_tensors.push_back(spec);
     }

@@ -96,8 +96,11 @@ def main() -> int:
         write_fixture(source)
         source_hash = sha256(source)
 
+        missing_map = root / "missing-map.gguf"
+        result = subprocess.run([str(converter), "--strict-native", str(source), str(missing_map)])
+        assert result.returncode != 0 and not missing_map.exists(), "strict mode accepted a missing TQ2 map"
         subprocess.run(
-            [str(converter), str(source), str(output), "--tq2-code-map", "n0p0"],
+            [str(converter), "--strict-native", str(source), str(output), "--tq2-code-map", "n0p0"],
             check=True,
         )
         subprocess.run(
@@ -219,6 +222,10 @@ def main() -> int:
         rejected_output = root / "must-not-exist.gguf"
         write_fixture(inexact_source, i2s_scale=0.1)
         inexact_source_hash = sha256(inexact_source)
+        strict_rejected = root / "strict-inexact.gguf"
+        strict_result = subprocess.run([str(converter), "--strict-native", str(inexact_source),
+                                        str(strict_rejected), "--tq2-code-map", "n0p0"])
+        assert strict_result.returncode != 0 and not strict_rejected.exists(), "strict mode accepted inexact I2_S"
         result = subprocess.run(
             [
                 str(converter), str(inexact_source), str(rejected_output),

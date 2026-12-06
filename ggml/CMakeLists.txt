@@ -335,9 +335,6 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-cpp.h
     include/ggml-cuda.h
     include/ggml-opt.h
-    include/ggml-b1i8.h
-    include/ggml-qv8.h
-    include/ggml-tq4-cuda.h
     include/ggml-metal.h
     include/ggml-rpc.h
     include/ggml-virtgpu.h

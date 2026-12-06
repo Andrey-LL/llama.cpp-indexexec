@@ -202,8 +202,11 @@ license_add_file("llama.cpp" "LICENSE")
 #
 
 if (LLAMA_USE_SYSTEM_GGML)
-    message(STATUS "Using system-provided libggml, skipping ggml build")
-    find_package(ggml REQUIRED)
+    message(STATUS "Using installed IndexExec GGML package, skipping bundled ggml build")
+    find_package(ggml CONFIG REQUIRED)
+    if (NOT GGML_INDEXEXEC_PACKAGE OR NOT GGML_INDEXEXEC_NATIVE OR NOT GGML_CPU)
+        message(FATAL_ERROR "Install a native CPU IndexExec package and set ggml_DIR to its lib/cmake/ggml directory")
+    endif()
     add_library(ggml ALIAS ggml::ggml)
 endif()
 

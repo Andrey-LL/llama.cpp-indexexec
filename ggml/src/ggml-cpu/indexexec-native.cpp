@@ -1,5 +1,6 @@
 #include "indexexec-native.h"
 #include "indexexec-native-core.h"
+#include "indexexec-q8-prepare-avx2.h"
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "ggml-cpu-impl.h"
@@ -68,10 +69,19 @@ Mode read_mode(const ggml_compute_params *p,const ggml_tensor *op,Format f){
 const uint8_t *input_row(const ggml_tensor *a,size_t row){return static_cast<const uint8_t*>(a->data)+(row%size_t(a->ne[1]))*a->nb[1]+(row/size_t(a->ne[1]))*a->nb[2];}
 float *output_row(ggml_tensor *op,size_t row){return reinterpret_cast<float*>(static_cast<uint8_t*>(op->data)+(row%size_t(op->ne[1]))*op->nb[1]+(row/size_t(op->ne[1]))*op->nb[2]);}
 int32_t expert_id(const ggml_tensor *ids,size_t r){int32_t v;std::memcpy(&v,static_cast<const uint8_t*>(ids->data)+(r%size_t(ids->ne[0]))*ids->nb[0]+(r/size_t(ids->ne[0]))*ids->nb[1],4);return v;}
-void prepare_one(Format f,Mode m,const ggml_tensor *a,const Layout &l,uint8_t *ws,size_t row,size_t b,ggml_from_float_t q8){
+void prepare_one(Format f,Mode m,const ggml_tensor *a,const Layout &l,uint8_t *ws,size_t row,size_t b,ggml_from_float_t q8,bool fast_q8){
     const auto *src=input_row(a,row);block_q8_K block{};
     if(a->type==GGML_TYPE_Q8_K)std::memcpy(&block,src+b*sizeof(block),sizeof(block));
-    else {auto *x=reinterpret_cast<const float*>(src+b*256*sizeof(float));if(m!=Mode::l1||!l1_quantize(f,x,block.qs,block.d)){q8(x,&block,256);requantize(block.qs,block.d,m);}}
+    else {auto *x=reinterpret_cast<const float*>(src+b*256*sizeof(float));if(m!=Mode::l1||!l1_quantize(f,x,block.qs,block.d)){
+        bool prepared=false;
+#if defined(IX_X86)
+        if(fast_q8&&m==Mode::q8)prepared=ixq8::prepare(x,block.qs,block.d);
+#else
+        (void)fast_q8;
+#endif
+        if(!prepared)q8(x,&block,256);
+        requantize(block.qs,block.d,m);
+    }}
     auto *base=ws+row*l.row_stride;auto *sc=reinterpret_cast<float*>(base+l.scale_offset);sc[b]=block.d;base[l.flag_offset+b]=build_block(f,block.qs,base+b*l.lut_stride,m);
 }
 } // namespace
@@ -93,6 +103,13 @@ extern "C" bool ggml_indexexec_native_compute(ggml_compute_params *p,ggml_tensor
     auto *ws=reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p->wdata)+63)&~uintptr_t(63));
     auto *routes=reinterpret_cast<Route*>(ws+l.route_offset);auto *counts=reinterpret_cast<size_t*>(ws+l.count_offset);auto *next=counts+l.e+1;
     const Format f=w->type==GGML_TYPE_IDXEXEC_MASK32?Format::mask:Format::structural;const Mode mode=read_mode(p,op,f);
+    bool fast_q8=false;
+#if defined(IX_X86)
+    static const bool q8_opt=[](){const char *v=std::getenv("GGML_CPU_INDEXEXEC_Q8_PREPARE_AVX2");return v&&std::strcmp(v,"1")==0;}();
+    // The measured gain is prefill-only. Decode keeps the baseline quantizer.
+    fast_q8=q8_opt&&!p->use_ref&&mode==Mode::q8&&accelerated()&&
+            ggml_threadpool_get_execution_phase(p->threadpool)==1;
+#endif
     const size_t ith=p->ith,nth=p->nth;
     if(ith==0){const char *trace=std::getenv("GGML_CPU_INDEXEXEC_NATIVE_TRACE");if(trace&&strcmp(trace,"1")==0){
         static std::atomic<unsigned> seen[3]{};const int phase=ggml_threadpool_get_execution_phase(p->threadpool);unsigned key=(f==Format::mask?0:12)+(l.routed?6:0)+unsigned(int(mode)-4);unsigned bit=1u<<key;
@@ -109,7 +126,7 @@ extern "C" bool ggml_indexexec_native_compute(ggml_compute_params *p,ggml_tensor
     // worker. A single shared barrier publishes the LUTs and route mapping.
     auto q8=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;GGML_ASSERT(q8);
     const size_t prep=l.rows*l.blocks;const size_t p0=(prep/nth)*ith+std::min(ith,prep%nth),p1=p0+prep/nth+(ith<prep%nth);
-    for(size_t j=p0;j<p1;j++)prepare_one(f,mode,a,l,ws,j/l.blocks,j%l.blocks,q8);
+    for(size_t j=p0;j<p1;j++)prepare_one(f,mode,a,l,ws,j/l.blocks,j%l.blocks,q8,fast_q8);
     if(nth>1)ggml_barrier(p->threadpool);
     const auto *codes=static_cast<const uint8_t*>(w->data);const auto *scales=reinterpret_cast<const uint16_t*>(codes+l.e*l.tile*l.blocks*2048);
     // Chunk assignment uses the existing GGML counter, no worker creation,
