@@ -84,6 +84,67 @@ def write_fixture(path: Path, *, i2s_scale: float = 0.5) -> None:
     writer.close()
 
 
+def check_group_formats(converter: Path, root: Path) -> None:
+    rng=np.random.default_rng(814)
+    for qt,group,block_bytes,target in (
+        (Q.Q2_0,64,18,Q.IDXEXEC_MASK32_S64),
+        (Q.PQ2_0,128,34,Q.IDXEXEC_MASK32_S128),
+        (Q.PTQ1_0,128,28,Q.IDXEXEC_MASK32_S128),
+    ):
+        E,N,K=2,33,3*group
+        original=np.empty((E,N,3,block_bytes),dtype=np.uint8)
+        trits=np.empty((E,N,K),dtype=np.int8)
+        scales=np.empty((E,N,3),dtype=np.uint16)
+        for e in range(E):
+            for n in range(N):
+                for b in range(3):
+                    block=original[e,n,b]; sb=(0x0001,0x3c00,0x4200,0x8001,0x3800)[(e+n+b)%5];scales[e,n,b]=sb
+                    if qt==Q.PTQ1_0:
+                        block[:26]=rng.integers(0,256,26,dtype=np.uint8)
+                        block[26:]=np.frombuffer(struct.pack('<H',sb),dtype=np.uint8)
+                        vals=[];pos=0
+                        for width,count in ((16,5),(8,5),(2,4)):
+                            for digit in range(count):
+                                for j in range(width):
+                                    vals.append((((int(block[pos+j])*3**digit)&255)*3>>8)-1)
+                            pos+=width
+                        trits[e,n,b*group:(b+1)*group]=vals
+                    else:
+                        block[:2]=np.frombuffer(struct.pack('<H',sb),dtype=np.uint8)
+                        vals=rng.integers(0,3,group,dtype=np.uint8)
+                        trits[e,n,b*group:(b+1)*group]=vals.astype(np.int8)-1
+                        block[2:]=vals[::4]|(vals[1::4]<<2)|(vals[2::4]<<4)|(vals[3::4]<<6)
+        def write(path,data):
+            writer=GGUFWriter(path,'llama');writer.add_block_count(1)
+            writer.add_tensor('blk.0.ffn_up.weight',data.reshape(-1).view(np.int8),raw_shape=(E,N,K),raw_dtype=qt)
+            writer.write_header_to_file();writer.write_kv_data_to_file();writer.write_tensors_to_file();writer.close()
+        source=root/(qt.name+'-source.gguf');out=root/(qt.name+'-target.gguf')
+        write(source,original);source_hash=sha256(source)
+        subprocess.run([str(converter),'--strict-native',str(source),str(out)],check=True)
+        subprocess.run([str(converter),'--strict-native','--verify',str(source),str(out)],check=True)
+        assert sha256(source)==source_hash
+        t=GGUFReader(out).tensors[0];assert t.tensor_type==target
+        data=np.asarray(t.data).reshape(-1).view(np.uint8)
+        tiles=(N+31)//32;code_bytes=E*tiles*K*8
+        assert data.size==code_bytes+E*tiles*3*64
+        for e in range(E):
+            for n in range(N):
+                ti=e*tiles+n//32
+                for k in range(K):
+                    c=int(data[(ti*(K//4)+k//4)*32+n%32]);j=k%4
+                    assert ((c>>j)&1)-((c>>(j+4))&1)==int(trits[e,n,k])
+                for b in range(3):
+                    off=code_bytes+(ti*3+b)*64+(n%32)*2
+                    assert struct.unpack_from('<H',data,off)[0]==scales[e,n,b]
+        if qt!=Q.PTQ1_0:
+            bad=original.copy();bad[0,0,0,0:2]=np.frombuffer(struct.pack('<H',0x3c00),dtype=np.uint8);bad[0,0,0,2]|=3
+            src=root/(qt.name+'-nonternary.gguf');dst=root/(qt.name+'-rejected.gguf');write(src,bad)
+            ret=subprocess.run([str(converter),'--strict-native',str(src),str(dst)])
+            assert ret.returncode!=0 and not dst.exists()
+        print('PASS exact scale groups',qt.name)
+
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: test-idxexec-convert.py CONVERTER", file=sys.stderr)
@@ -117,7 +178,7 @@ def main() -> int:
         expected = {
             "blk.0.ffn_up.weight": (int(Q.IDXEXEC_MASK32), 4 * 4224),  # E=2, N=33 partial tiles.
             "blk.0.ffn_down.weight": (int(Q.IDXEXEC_MASK32), 4224),
-            "blk.0.ffn_gate.weight": (int(Q.IDXEXEC_MASK32), 2112),
+            "blk.0.ffn_gate.weight": (int(Q.IDXEXEC_MASK32_F32T), 2052),
             "blk.0.attn_q.weight": (int(Q.IDXEXEC_MASK32), 2112),
             "blk.0.attn_k.weight": (int(Q.IDXEXEC_MASK32), 2112),
             "blk.0.attn_v.weight": (int(Q.IDXEXEC_STRUCT32), 2112),
@@ -214,37 +275,25 @@ def main() -> int:
         # The two I2 formats have simple all-zero fixtures: code zero is -1,
         # while I2_V4's implicit scale is one and I2_S carries an exact 0.5.
         assert int(np.asarray(converted["blk.0.ffn_gate.weight"].data).reshape(-1)[0]) == 0xF0
-        assert bytes(np.asarray(converted["blk.0.ffn_gate.weight"].data).reshape(-1)[2048:2050]) == bytes.fromhex("0038")
+        assert bytes(np.asarray(converted["blk.0.ffn_gate.weight"].data).reshape(-1)[2048:2052]) == bytes.fromhex("0000003f")
         assert int(np.asarray(converted["blk.0.attn_q.weight"].data).reshape(-1)[0]) == 0xF0
         assert bytes(np.asarray(converted["blk.0.attn_q.weight"].data).reshape(-1)[2048:2050]) == bytes.fromhex("003c")
 
         inexact_source = root / "inexact-i2s.gguf"
-        rejected_output = root / "must-not-exist.gguf"
+        exact_output = root / "tensor-f32-scale.gguf"
         write_fixture(inexact_source, i2s_scale=0.1)
-        inexact_source_hash = sha256(inexact_source)
-        strict_rejected = root / "strict-inexact.gguf"
-        strict_result = subprocess.run([str(converter), "--strict-native", str(inexact_source),
-                                        str(strict_rejected), "--tq2-code-map", "n0p0"])
-        assert strict_result.returncode != 0 and not strict_rejected.exists(), "strict mode accepted inexact I2_S"
-        result = subprocess.run(
-            [
-                str(converter), str(inexact_source), str(rejected_output),
-                "--tq2-code-map", "n0p0",
-            ],
-            check=True,
-        )
-        preserved = {tensor.name: tensor for tensor in GGUFReader(rejected_output).tensors}
-        assert sha256(inexact_source) == inexact_source_hash
-        assert int(preserved["blk.0.ffn_gate.weight"].tensor_type) == int(Q.I2_S)
-        assert int(preserved["blk.0.ffn_up.weight"].tensor_type) == int(Q.IDXEXEC_MASK32)
-        assert int(preserved["blk.0.attn_v.weight"].tensor_type) == int(Q.IDXEXEC_STRUCT32)
-        subprocess.run(
-            [
-                str(converter), "--verify", str(inexact_source), str(rejected_output),
-                "--tq2-code-map", "n0p0",
-            ],
-            check=True,
-        )
+        source_hash = sha256(inexact_source)
+        subprocess.run([str(converter), "--strict-native", str(inexact_source), str(exact_output),
+                        "--tq2-code-map", "n0p0"], check=True)
+        converted = {tensor.name: tensor for tensor in GGUFReader(exact_output).tensors}
+        t=converted["blk.0.ffn_gate.weight"]
+        assert int(t.tensor_type)==int(Q.IDXEXEC_MASK32_F32T)
+        assert t.n_bytes==2052
+        assert bytes(np.asarray(t.data).reshape(-1)[2048:2052])==bytes.fromhex("cdcccc3d")
+        subprocess.run([str(converter), "--verify", "--strict-native", str(inexact_source), str(exact_output),
+                        "--tq2-code-map", "n0p0"], check=True)
+        assert sha256(inexact_source)==source_hash
+        check_group_formats(converter,root)
 
     print("PASS converter: TQ1_0, TQ2_0, STQ1_0, legacy Pair-v6, exact/inexact I2_S scale handling, I2_V4, partial tile, metadata copy, and verify")
     return 0

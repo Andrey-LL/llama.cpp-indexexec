@@ -70,6 +70,52 @@ static void run(ggml_backend_t be,bool structural,bool routed,bool prequant,int 
     ggml_backend_buffer_free(buffer);ggml_free(ctx);
     std::printf("PASS %s %s %s K=%d N=%d tokens=%d experts=%d narrow=%d extreme=%d\n",structural?"Struct32":"Mask32",routed?"MMID":"MM",prequant?"Q8_K":"F32",K,N,tokens,experts,int(narrow),int(extreme));
 }
+// Exercise the new scale policies through the actual GGML graph, including
+// multiple experts, output tails, K tails, prequantized Q8_K, F32 and ref mode.
+static void run_scaled(ggml_backend_t be,int g,int K,bool routed,bool prequant,SetRef set_ref){
+    const int N=33,E=2,M=4,A=1,R=routed?2*M:M,T=2,B=(K+255)/256;
+    auto type=g==0?GGML_TYPE_IDXEXEC_MASK32_F32T:g==16?GGML_TYPE_IDXEXEC_MASK32_S16:g==32?GGML_TYPE_IDXEXEC_MASK32_S32:g==64?GGML_TYPE_IDXEXEC_MASK32_S64:GGML_TYPE_IDXEXEC_MASK32_S128;
+    ggml_init_params ip{};ip.mem_size=2*1024*1024;ip.no_alloc=true;
+    auto *ctx=ggml_init(ip);CHECK(ctx);
+    auto *w=ggml_new_tensor_3d(ctx,type,K,N,E);
+    auto *a=ggml_new_tensor_3d(ctx,prequant?GGML_TYPE_Q8_K:GGML_TYPE_F32,K,A,M);
+    auto *ids=routed?ggml_new_tensor_2d(ctx,GGML_TYPE_I32,2,M):nullptr;
+    auto *out=routed?ggml_mul_mat_id(ctx,w,a,ids):ggml_mul_mat(ctx,w,a);
+    auto *graph=ggml_new_graph(ctx);ggml_build_forward_expand(graph,out);CHECK(ggml_backend_supports_op(be,out));
+    auto *buffer=ggml_backend_alloc_ctx_tensors(ctx,be);CHECK(buffer);
+    const size_t codes=size_t(E)*T*K*8,ns=g?size_t(E)*T*(K/g)*32:0;
+    std::vector<uint8_t> wb(codes+(g?ns*2:4));std::vector<uint16_t> hs(ns);
+    constexpr uint16_t bits[]={0x3c00,0x3800,0x3400,0x0001,0x8001};
+    constexpr float scales[]={1.f,.5f,.25f,0x1p-24f,-0x1p-24f};
+    const float tensor_scale=.1f;
+    std::mt19937 rng(5421+K+g);
+    for(size_t i=0;i<codes;++i){uint8_t c=0;for(int j=0;j<4;++j){int v=rng()%3;if(v==1)c|=1u<<j;if(v==2)c|=16u<<j;}wb[i]=c;}
+    for(size_t i=0;i<ns;++i)hs[i]=bits[i%5];
+    if(g)std::memcpy(wb.data()+codes,hs.data(),ns*2);else std::memcpy(wb.data()+codes,&tensor_scale,4);
+    CHECK(ggml_nbytes(w)==wb.size());CHECK(ggml_validate_row_data(type,wb.data(),wb.size()));
+    std::vector<float> xf(size_t(M)*K),d(size_t(M)*B);std::vector<int8_t> q(size_t(M)*K);
+    std::vector<uint8_t> aq(size_t(M)*B*292);std::vector<int32_t> routes(size_t(M)*2);
+    for(int t=0;t<M;++t)for(int b=0;b<B;++b){size_t off=size_t(t)*K+b*256;const int valid=std::min(256,K-b*256);d[t*B+b]=.03125f;
+        for(int i=0;i<valid;++i){int v=i==0?-127:int(rng()%253)-126;if(prequant&&b==0)v=-128;q[off+i]=int8_t(v);xf[off+i]=float(v)*d[t*B+b];}
+        if(prequant){CHECK(valid==256);auto*p=aq.data()+(t*B+b)*292;std::memcpy(p,&d[t*B+b],4);std::memcpy(p+4,q.data()+off,256);for(int j=0;j<16;++j){int16_t sum=0;for(int i=0;i<16;++i)sum+=q[off+j*16+i];std::memcpy(p+260+j*2,&sum,2);}}
+    }
+    for(int t=0;t<M;++t){routes[t*2]=t%E;routes[t*2+1]=(t+1)%E;}
+    ggml_backend_tensor_set(w,wb.data(),0,wb.size());if(prequant)ggml_backend_tensor_set(a,aq.data(),0,aq.size());else ggml_backend_tensor_set(a,xf.data(),0,xf.size()*4);
+    if(routed)ggml_backend_tensor_set(ids,routes.data(),0,routes.size()*4);
+    std::vector<float> expect(size_t(R)*N),got(expect.size());
+    for(int r=0;r<R;++r){const int t=routed?r/2:r,e=routed?routes[r]:t/(M/E);
+        for(int n=0;n<N;++n){size_t ti=size_t(e)*T+n/32;float y=0;
+            for(int b=0;b<B;++b){int count=std::min(256,K-b*256),step=g?g:count;for(int z=0;z<count;z+=step){int sum=0;
+                for(int i=z;i<z+step;++i){int x=b*256+i;uint8_t c=wb[(ti*(K/4)+x/4)*32+n%32];sum+=q[t*K+x]*(int((c>>(x%4))&1)-int((c>>(x%4+4))&1));}
+                float s=g?scales[((ti*(K/g)+(b*256+z)/g)*32+n%32)%5]:tensor_scale;
+                y=std::fma(float(sum)*d[t*B+b],s,y);
+            }}expect[size_t(r)*N+n]=y;
+        }
+    }
+    for(bool use_ref:{false,true}){set_ref(be,use_ref);CHECK(ggml_backend_graph_compute(be,graph)==GGML_STATUS_SUCCESS);ggml_backend_tensor_get(out,got.data(),0,got.size()*4);CHECK(!std::memcmp(expect.data(),got.data(),got.size()*4));}
+    set_ref(be,false);ggml_backend_buffer_free(buffer);ggml_free(ctx);std::printf("PASS scaled g=%d K=%d routed=%d prequant=%d\n",g,K,int(routed),int(prequant));
+}
+
 int main(int argc,char **argv){
     const char*name=argc==2?argv[1]:"CPU";CHECK(argc<=2);
     ggml_backend_load_all();
@@ -81,6 +127,10 @@ int main(int argc,char **argv){
     auto phase=reinterpret_cast<SetPhase>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_cpu_set_execution_phase"));
     if(cpu)CHECK(threads&&ref&&phase);
     for(int nt:{1,4}){if(!cpu&&nt==4)break;if(cpu)threads(be,nt);
+      if(cpu){phase(be,0);for(int g:{0,16,32,64,128})for(bool routed:{false,true}){
+        run_scaled(be,g,g==64?192:384,routed,false,ref);
+        run_scaled(be,g,512,routed,true,ref);
+      }}
       for(bool s:{false,true})for(bool q:{false,true}){
         if(cpu){phase(be,2);}
         run(be,s,false,q,256,33,1,1,1,1,false,q,ref);

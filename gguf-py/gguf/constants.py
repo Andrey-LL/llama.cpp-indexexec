@@ -5398,6 +5398,11 @@ class GGMLQuantizationType(IntEnum):
     IDXEXEC_RESERVED_152 = 152
     IDXEXEC_STRUCT32 = 153
     IDXEXEC_MASK32   = 154
+    IDXEXEC_MASK32_S64 = 155
+    IDXEXEC_MASK32_S128 = 156
+    IDXEXEC_MASK32_F32T = 157
+    IDXEXEC_MASK32_S32 = 158
+    IDXEXEC_MASK32_S16 = 159
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -5616,6 +5621,11 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     # logical rate for full 32-row tiles; GGUFReader handles tails separately.
     GGMLQuantizationType.IDXEXEC_STRUCT32: (256, 66),
     GGMLQuantizationType.IDXEXEC_MASK32:   (256, 66),
+    GGMLQuantizationType.IDXEXEC_MASK32_S64: (64, 18),
+    GGMLQuantizationType.IDXEXEC_MASK32_S128: (128, 34),
+    GGMLQuantizationType.IDXEXEC_MASK32_F32T: (128, 32),
+    GGMLQuantizationType.IDXEXEC_MASK32_S32: (32, 10),
+    GGMLQuantizationType.IDXEXEC_MASK32_S16: (16, 6),
 }
 
 

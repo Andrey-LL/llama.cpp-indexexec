@@ -264,6 +264,26 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_IDXEXEC_MASK32_S64] = {
+        .from_float = NULL, .vec_dot = NULL,
+        .vec_dot_type = GGML_TYPE_Q8_K, .nrows = 1,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_S128] = {
+        .from_float = NULL, .vec_dot = NULL,
+        .vec_dot_type = GGML_TYPE_Q8_K, .nrows = 1,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_F32T] = {
+        .from_float = NULL, .vec_dot = NULL,
+        .vec_dot_type = GGML_TYPE_Q8_K, .nrows = 1,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_S32] = {
+        .from_float = NULL, .vec_dot = NULL,
+        .vec_dot_type = GGML_TYPE_Q8_K, .nrows = 1,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_S16] = {
+        .from_float = NULL, .vec_dot = NULL,
+        .vec_dot_type = GGML_TYPE_Q8_K, .nrows = 1,
+    },
     [GGML_TYPE_IDXEXEC_MASK32] = {
         .from_float               = NULL,
         .vec_dot                  = NULL,

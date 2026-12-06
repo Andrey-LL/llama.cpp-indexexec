@@ -13,7 +13,12 @@ import numpy as np
 
 def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
     if quant_type in (GGMLQuantizationType.IDXEXEC_STRUCT32,
-                      GGMLQuantizationType.IDXEXEC_MASK32):
+                      GGMLQuantizationType.IDXEXEC_MASK32,
+                      GGMLQuantizationType.IDXEXEC_MASK32_S64,
+                      GGMLQuantizationType.IDXEXEC_MASK32_S128,
+                      GGMLQuantizationType.IDXEXEC_MASK32_F32T,
+                      GGMLQuantizationType.IDXEXEC_MASK32_S32,
+                      GGMLQuantizationType.IDXEXEC_MASK32_S16):
         # These tensors are tiled across output rows, so a partial final tile
         # occupies the same physical size as a full 32-row tile. Return the
         # flattened physical payload shape; the original logical dimensions
@@ -22,15 +27,18 @@ def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantization
             raise ValueError(f"{quant_type.name} requires positive dimensions")
         k = int(shape[-1])
         n = int(shape[-2]) if len(shape) >= 2 else 1
-        if k % 256 != 0:
-            raise ValueError(f"{quant_type.name} K dimension ({k}) is not a multiple of 256")
+        group, type_size = GGML_QUANT_SIZES[quant_type]
+        if k % group != 0:
+            raise ValueError(f"{quant_type.name} K dimension ({k}) is not a multiple of {group}")
         experts = 1
         expert_dims = shape[:-2] if len(shape) >= 2 else ()
         for dim in expert_dims:
             experts *= int(dim)
         tiles = (n + 31) // 32
-        blocks = k // 256
-        physical_bytes = experts * tiles * blocks * 2112
+        blocks = k // group
+        physical_bytes = experts * tiles * blocks * 32 * type_size
+        if quant_type == GGMLQuantizationType.IDXEXEC_MASK32_F32T:
+            physical_bytes += 4
         return (physical_bytes,)
     block_size, type_size = GGML_QUANT_SIZES[quant_type]
     if shape[-1] % block_size != 0:
@@ -40,7 +48,12 @@ def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantization
 
 def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
     if quant_type in (GGMLQuantizationType.IDXEXEC_STRUCT32,
-                      GGMLQuantizationType.IDXEXEC_MASK32):
+                      GGMLQuantizationType.IDXEXEC_MASK32,
+                      GGMLQuantizationType.IDXEXEC_MASK32_S64,
+                      GGMLQuantizationType.IDXEXEC_MASK32_S128,
+                      GGMLQuantizationType.IDXEXEC_MASK32_F32T,
+                      GGMLQuantizationType.IDXEXEC_MASK32_S32,
+                      GGMLQuantizationType.IDXEXEC_MASK32_S16):
         raise ValueError(
             f"{quant_type.name} is output-tiled; preserve its logical GGUF shape "
             "with GGUFWriter.add_tensor_info and provide the physical byte payload"

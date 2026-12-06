@@ -1,5 +1,6 @@
 #include "indexexec-native.h"
 #include "indexexec-native-core.h"
+#include "indexexec-scaled-mask.h"
 #include "indexexec-q8-prepare-avx2.h"
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -24,13 +25,22 @@ bool mul(size_t a,size_t b,size_t &v){if(b&&a>SIZE_MAX/b)return false;v=a*b;retu
 bool add(size_t a,size_t b,size_t &v){if(a>SIZE_MAX-b)return false;v=a+b;return true;}
 bool align64(size_t a,size_t &v){return add(a,63,v)&&(v&=~size_t(63),true);}
 size_t ceildiv(size_t a,size_t b){return a/b+(a%b!=0);}
+// 0 = one FP32 tensor scale; otherwise original FP16 group granularity.
+size_t scale_group(enum ggml_type t){
+    if(t==GGML_TYPE_IDXEXEC_MASK32_S64)return 64;
+    if(t==GGML_TYPE_IDXEXEC_MASK32_S128)return 128;
+    if(t==GGML_TYPE_IDXEXEC_MASK32_F32T)return 0;
+    if(t==GGML_TYPE_IDXEXEC_MASK32_S32)return 32;
+    if(t==GGML_TYPE_IDXEXEC_MASK32_S16)return 16;
+    return 256;
+}
 bool shape(const ggml_tensor *op,Layout &l){
     if(!op||(op->op!=GGML_OP_MUL_MAT&&op->op!=GGML_OP_MUL_MAT_ID))return false;
     auto *w=op->src[0],*a=op->src[1];if(!ggml_indexexec_native_type(w)||!a||w->view_src||w->ne[3]!=1||a->ne[3]!=1||op->type!=GGML_TYPE_F32||op->nb[0]!=4)return false;
-    if(w->ne[0]<=0||w->ne[0]%256||w->ne[1]<=0||w->ne[2]<=0||a->ne[0]!=w->ne[0]||a->ne[1]<=0||a->ne[2]<=0||op->ne[0]!=w->ne[1]||op->ne[3]!=1)return false;
+    if(w->ne[0]<=0||w->ne[0]%ggml_blck_size(w->type)||w->ne[1]<=0||w->ne[2]<=0||a->ne[0]!=w->ne[0]||a->ne[1]<=0||a->ne[2]<=0||op->ne[0]!=w->ne[1]||op->ne[3]!=1)return false;
     if((a->type!=GGML_TYPE_F32&&a->type!=GGML_TYPE_Q8_K)||a->nb[0]!=ggml_type_size(a->type))return false;
     // Current persisted format stores complete code plane then scale plane.
-    l={};l.k=w->ne[0];l.n=w->ne[1];l.e=w->ne[2];l.tile=ceildiv(l.n,32);l.blocks=l.k/256;l.routed=op->op==GGML_OP_MUL_MAT_ID;l.lut_stride=lut_block_bytes;
+    l={};l.k=w->ne[0];l.n=w->ne[1];l.e=w->ne[2];l.tile=ceildiv(l.n,32);l.blocks=ceildiv(l.k,256);l.routed=op->op==GGML_OP_MUL_MAT_ID;l.lut_stride=lut_block_bytes;
 #if defined(IX_ARM)
     // Struct32 TBL2 uses 64 bytes/quartet for exact wide LUTs. Byte LUTs
     // compact in place to half that size; reserve the maximum per K block.
@@ -44,7 +54,11 @@ bool shape(const ggml_tensor *op,Layout &l){
         if(!mul(size_t(ids->ne[0]),size_t(ids->ne[1]),l.routes))return false;
     }else {if(a->ne[2]%w->ne[2]||op->ne[1]!=a->ne[1]||op->ne[2]!=a->ne[2])return false;l.routes=l.rows;}
     size_t x,y,weight_bytes,route_bytes,count_bytes;
-    if(!mul(l.tile,l.e,x)||!mul(x,l.blocks,x)||!mul(x,2112,weight_bytes)||weight_bytes!=ggml_nbytes(w))return false;
+    const size_t group=scale_group(w->type);
+    if(a->type==GGML_TYPE_Q8_K && l.k%256)return false;
+    if(!mul(l.tile,l.e,x)||!mul(x,l.k/ggml_blck_size(w->type),x)||
+       !mul(x,32*ggml_type_size(w->type),weight_bytes)||
+       (!group&&!add(weight_bytes,sizeof(float),weight_bytes))||weight_bytes!=ggml_nbytes(w))return false;
     if(!mul(l.blocks,l.lut_stride,l.scale_offset)||!mul(l.blocks,sizeof(float),x)||!add(l.scale_offset,x,l.flag_offset)||!add(l.flag_offset,l.blocks,x)||!align64(x,l.row_stride)||!mul(l.row_stride,l.rows,x)||!align64(x,l.route_offset)||!mul(l.routes,sizeof(Route),route_bytes)||!add(l.route_offset,route_bytes,x)||!align64(x,l.count_offset)||!add(l.e,1,y)||!mul(y,2*sizeof(size_t),count_bytes)||!add(l.count_offset,count_bytes,x)||!add(x,63,l.total))return false;
     // ggml_threadpool_chunk_add uses signed int. Leave headroom for workers.
     if(!mul(l.routes,l.tile,x)||x>size_t(INT_MAX/2))return false;
@@ -72,7 +86,10 @@ int32_t expert_id(const ggml_tensor *ids,size_t r){int32_t v;std::memcpy(&v,stat
 void prepare_one(Format f,Mode m,const ggml_tensor *a,const Layout &l,uint8_t *ws,size_t row,size_t b,ggml_from_float_t q8,bool fast_q8){
     const auto *src=input_row(a,row);block_q8_K block{};
     if(a->type==GGML_TYPE_Q8_K)std::memcpy(&block,src+b*sizeof(block),sizeof(block));
-    else {auto *x=reinterpret_cast<const float*>(src+b*256*sizeof(float));if(m!=Mode::l1||!l1_quantize(f,x,block.qs,block.d)){
+    else {auto *x=reinterpret_cast<const float*>(src+b*256*sizeof(float));
+        float padded[256];const size_t valid=std::min(size_t(256),l.k-b*256);
+        if(valid<256){std::copy(x,x+valid,padded);std::fill(padded+valid,padded+256,0.f);x=padded;}
+        if(m!=Mode::l1||!l1_quantize(f,x,block.qs,block.d)){
         bool prepared=false;
 #if defined(IX_X86)
         if(fast_q8&&m==Mode::q8)prepared=ixq8::prepare(x,block.qs,block.d);
@@ -85,7 +102,7 @@ void prepare_one(Format f,Mode m,const ggml_tensor *a,const Layout &l,uint8_t *w
     auto *base=ws+row*l.row_stride;auto *sc=reinterpret_cast<float*>(base+l.scale_offset);sc[b]=block.d;base[l.flag_offset+b]=build_block(f,block.qs,base+b*l.lut_stride,m);
 }
 } // namespace
-extern "C" bool ggml_indexexec_native_type(const ggml_tensor *t){return t&&(t->type==GGML_TYPE_IDXEXEC_MASK32||t->type==GGML_TYPE_IDXEXEC_STRUCT32);}
+extern "C" bool ggml_indexexec_native_type(const ggml_tensor *t){return t&&(t->type==GGML_TYPE_IDXEXEC_MASK32||t->type==GGML_TYPE_IDXEXEC_STRUCT32||t->type==GGML_TYPE_IDXEXEC_MASK32_S64||t->type==GGML_TYPE_IDXEXEC_MASK32_S128||t->type==GGML_TYPE_IDXEXEC_MASK32_F32T||t->type==GGML_TYPE_IDXEXEC_MASK32_S32||t->type==GGML_TYPE_IDXEXEC_MASK32_S16);}
 extern "C" bool ggml_indexexec_native_enabled(){
 #if defined(GGML_INDEXEXEC_NATIVE_ONLY)
     return true;
@@ -102,7 +119,7 @@ extern "C" bool ggml_indexexec_native_compute(ggml_compute_params *p,ggml_tensor
     GGML_ASSERT(!a->buffer||ggml_backend_buffer_is_host(a->buffer));
     auto *ws=reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p->wdata)+63)&~uintptr_t(63));
     auto *routes=reinterpret_cast<Route*>(ws+l.route_offset);auto *counts=reinterpret_cast<size_t*>(ws+l.count_offset);auto *next=counts+l.e+1;
-    const Format f=w->type==GGML_TYPE_IDXEXEC_MASK32?Format::mask:Format::structural;const Mode mode=read_mode(p,op,f);
+    const Format f=w->type==GGML_TYPE_IDXEXEC_STRUCT32?Format::structural:Format::mask;const Mode mode=read_mode(p,op,f);
     bool fast_q8=false;
 #if defined(IX_X86)
     static const bool q8_opt=[](){const char *v=std::getenv("GGML_CPU_INDEXEXEC_Q8_PREPARE_AVX2");return v&&std::strcmp(v,"1")==0;}();
@@ -128,7 +145,11 @@ extern "C" bool ggml_indexexec_native_compute(ggml_compute_params *p,ggml_tensor
     const size_t prep=l.rows*l.blocks;const size_t p0=(prep/nth)*ith+std::min(ith,prep%nth),p1=p0+prep/nth+(ith<prep%nth);
     for(size_t j=p0;j<p1;j++)prepare_one(f,mode,a,l,ws,j/l.blocks,j%l.blocks,q8,fast_q8);
     if(nth>1)ggml_barrier(p->threadpool);
-    const auto *codes=static_cast<const uint8_t*>(w->data);const auto *scales=reinterpret_cast<const uint16_t*>(codes+l.e*l.tile*l.blocks*2048);
+    const size_t group=scale_group(w->type);
+    const auto *codes=static_cast<const uint8_t*>(w->data);
+    const auto *scale_bytes=codes+l.e*l.tile*l.k*8;
+    const auto *scales=reinterpret_cast<const uint16_t*>(scale_bytes);
+    float tensor_scale=0.f;if(!group)std::memcpy(&tensor_scale,scale_bytes,sizeof(float));
     // Chunk assignment uses the existing GGML counter, no worker creation,
     // private threadpool, queue, TP or EP. Small M splits N; larger M groups
     // routes and reuses a weight tile across a group of activation rows.
@@ -139,9 +160,10 @@ extern "C" bool ggml_indexexec_native_compute(ggml_compute_params *p,ggml_tensor
     for(size_t task=ith;task<tasks;task=size_t(ggml_threadpool_chunk_add(p->threadpool,1))){
         const size_t r0=(task/tg)*rchunk,r1=std::min(l.routes,r0+rchunk),t0=(task%tg)*tchunk,t1=std::min(l.tile,t0+tchunk);
         for(size_t rb=r0;rb<r1;){size_t re=rb+1;while(re<r1&&routes[re].expert==routes[rb].expert)++re;size_t e=routes[rb].expert;
-            for(size_t t=t0;t<t1;t++){const size_t tile_idx=e*l.tile+t;const auto *wc=codes+tile_idx*l.blocks*2048;const auto *sc=scales+tile_idx*l.blocks*32;const size_t lanes=std::min(size_t(32),l.n-t*32);
+            for(size_t t=t0;t<t1;t++){const size_t tile_idx=e*l.tile+t;const auto *wc=codes+tile_idx*l.k*8;const auto *sc=group?scales+tile_idx*(l.k/group)*32:nullptr;const size_t lanes=std::min(size_t(32),l.n-t*32);
                 for(size_t r=rb;r<re;r++){const auto &rt=routes[r];const auto *base=ws+rt.row*l.row_stride;float *dst=output_row(op,rt.output)+t*32;float tail[32];float *res=lanes==32?dst:tail;
-                    tile(f,wc,base,reinterpret_cast<const float*>(base+l.scale_offset),sc,base+l.flag_offset,res,l.blocks,mode,l.lut_stride,p->use_ref);if(lanes!=32)std::memcpy(dst,tail,lanes*sizeof(float));}
+                    if(group==256)tile(f,wc,base,reinterpret_cast<const float*>(base+l.scale_offset),sc,base+l.flag_offset,res,l.blocks,mode,l.lut_stride,p->use_ref);
+                    else ixscale::tile(wc,base,reinterpret_cast<const float*>(base+l.scale_offset),sc,tensor_scale,base+l.flag_offset,res,l.k,group,l.lut_stride,p->use_ref);if(lanes!=32)std::memcpy(dst,tail,lanes*sizeof(float));}
             }rb=re;}
     }
     return true;

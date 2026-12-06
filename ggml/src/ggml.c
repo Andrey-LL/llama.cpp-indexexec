@@ -885,6 +885,36 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq2_xxs,
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_IDXEXEC_MASK32_S64] = {
+        .type_name = "idxexec_mask32_s64",
+        .blck_size = 64,
+        .type_size = 18,
+        .is_quantized = true,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_S128] = {
+        .type_name = "idxexec_mask32_s128",
+        .blck_size = 128,
+        .type_size = 34,
+        .is_quantized = true,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_F32T] = {
+        .type_name = "idxexec_mask32_f32t",
+        .blck_size = 128,
+        .type_size = 32,
+        .is_quantized = true,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_S32] = {
+        .type_name = "idxexec_mask32_s32",
+        .blck_size = 32,
+        .type_size = 10,
+        .is_quantized = true,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_S16] = {
+        .type_name = "idxexec_mask32_s16",
+        .blck_size = 16,
+        .type_size = 6,
+        .is_quantized = true,
+    },
     [GGML_TYPE_IDXEXEC_MASK32] = {
         .type_name                = "idxexec_mask32",
         .blck_size                = 256,
@@ -1397,21 +1427,30 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
 
     if (tensor->view_src == NULL &&
         (tensor->type == GGML_TYPE_IDXEXEC_STRUCT32 ||
-         tensor->type == GGML_TYPE_IDXEXEC_MASK32)) {
-        if (tensor->ne[0] % 256 != 0) return 0;
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32 ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S64 ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S128 ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_F32T ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S32 ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S16)) {
+        const bool tensor_scale = tensor->type == GGML_TYPE_IDXEXEC_MASK32_F32T;
+        const uint64_t group = (uint64_t) ggml_blck_size(tensor->type);
+        const uint64_t tile_bytes = 32 * (uint64_t) ggml_type_size(tensor->type);
+        if ((uint64_t)tensor->ne[0] % group != 0) return 0;
         const uint64_t n = (uint64_t) tensor->ne[1];
         const uint64_t tiles = n / 32 + (n % 32 != 0);
         const uint64_t expert_axis = (uint64_t) tensor->ne[2];
         const uint64_t expert_lanes = (uint64_t) tensor->ne[3];
         if (expert_lanes != 0 && expert_axis > UINT64_MAX / expert_lanes) return 0;
         const uint64_t experts = expert_axis * expert_lanes;
-        const uint64_t blocks = (uint64_t) tensor->ne[0] / 256;
+        const uint64_t blocks = (uint64_t) tensor->ne[0] / group;
         if (tiles != 0 && experts > UINT64_MAX / tiles) return 0;
         const uint64_t tile_experts = tiles * experts;
         if (blocks != 0 && tile_experts > UINT64_MAX / blocks) return 0;
         const uint64_t tile_blocks = tile_experts * blocks;
-        if (tile_blocks > SIZE_MAX / 2112) return 0;
-        return (size_t) tile_blocks * 2112;
+        const size_t footer = tensor_scale ? sizeof(float) : 0;
+        if (tile_blocks > (SIZE_MAX - footer) / tile_bytes) return 0;
+        return (size_t) tile_blocks * tile_bytes + footer;
     }
 
     size_t nbytes;

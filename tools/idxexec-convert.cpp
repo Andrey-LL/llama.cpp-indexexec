@@ -32,6 +32,7 @@ struct TensorSpec {
     uint64_t target_scales_bytes = 0;
     std::array<int8_t, 4> tq2_map{};
     bool has_tq2_map = false;
+    uint64_t scale_group = 256; // 0 = tensor-wide FP32
 };
 
 struct gguf_deleter {
@@ -67,6 +68,24 @@ bool decode_source_trit(const TensorSpec & spec, const uint8_t * source,
     const size_t row_bytes = ggml_row_size(spec.source_type, int64_t(spec.k));
     const uint8_t * row = source + (expert * size_t(spec.n) + output) * row_bytes;
     switch (spec.source_type) {
+        case GGML_TYPE_PTQ1_0: {
+            const size_t j=input%128;
+            const uint8_t *block=row+(input/128)*28;
+            size_t byte,digit;
+            if(j<80){byte=j%16;digit=j/16;}
+            else if(j<120){byte=16+(j-80)%8;digit=(j-80)/8;}
+            else{byte=24+(j-120)%2;digit=(j-120)/2;}
+            static constexpr uint8_t powers[5]={1,3,9,27,81};
+            *trit=int8_t(int((uint16_t(uint8_t(block[byte]*powers[digit]))*3)>>8)-1);return true;
+        }
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0: {
+            const size_t g=spec.scale_group, j=input%g;
+            const uint8_t *block=row+(input/g)*(2+g/4);
+            const unsigned q=(block[2+j/4]>>(2*(j%4)))&3u;
+            if(q==3){if((read_u16(block)&0x7fff)!=0)return false;*trit=0;return true;}
+            *trit=int8_t(int(q)-1);return true;
+        }
         case GGML_TYPE_TQ1_0: {
             const size_t within = input % 256;
             const uint8_t * block = row + (input / 256) * 54;
@@ -150,10 +169,15 @@ bool decode_source_trit(const TensorSpec & spec, const uint8_t * source,
 
 bool read_source_scale_bits(const TensorSpec & spec, const uint8_t * source,
         size_t expert, size_t output, size_t group, uint16_t * bits) {
-    if (!source || !bits || group >= spec.k / 256) return false;
+    if (!source || !bits || !spec.scale_group || group >= spec.k / spec.scale_group) return false;
     const size_t row_bytes = ggml_row_size(spec.source_type, int64_t(spec.k));
     const uint8_t * row = source + (expert * size_t(spec.n) + output) * row_bytes;
     switch (spec.source_type) {
+        case GGML_TYPE_PTQ1_0:
+            *bits=read_u16(row+group*28+26);return (*bits&0x7c00u)!=0x7c00u;
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
+            *bits=read_u16(row+group*(2+spec.scale_group/4));return (*bits&0x7c00u)!=0x7c00u;
         case GGML_TYPE_TQ1_0:
             *bits = read_u16(row + group * 54 + 52); return true;
         case GGML_TYPE_TQ2_0:
@@ -211,11 +235,15 @@ bool make_tensor_spec(const gguf_context * gguf, int64_t tensor_id,
     const bool pair_v6 = source_type == GGML_TYPE_IDXEXEC_RESERVED_152;
     const bool i2_s = source_type == GGML_TYPE_I2_S;
     const bool i2_v4 = source_type == GGML_TYPE_I2_V_4;
-    if (!structural && !tq1 && !tq2 && !pair_v6 && !i2_s && !i2_v4) return false;
+    const bool q2=source_type==GGML_TYPE_Q2_0;
+    const bool pq2=source_type==GGML_TYPE_PQ2_0;
+    const bool ptq1=source_type==GGML_TYPE_PTQ1_0;
+    const uint64_t group=q2?64:pq2||ptq1||i2_s?128:256;
+    if (!structural && !tq1 && !tq2 && !pair_v6 && !i2_s && !i2_v4 && !q2 && !pq2 && !ptq1) return false;
 
     const int64_t * ne = gguf_get_tensor_ne(gguf, tensor_id);
     if (!ne || ne[0] <= 0 || ne[1] <= 0 || ne[2] <= 0 || ne[3] != 1 ||
-        ne[0] % 256 != 0) return false;
+        uint64_t(ne[0]) % group != 0) return false;
 
     const uint64_t n = uint64_t(ne[1]);
     const uint64_t k = uint64_t(ne[0]);
@@ -234,7 +262,12 @@ bool make_tensor_spec(const gguf_context * gguf, int64_t tensor_id,
     TensorSpec value{};
     value.id = tensor_id;
     value.source_type = source_type;
-    value.target_type = structural ? GGML_TYPE_IDXEXEC_STRUCT32 : GGML_TYPE_IDXEXEC_MASK32;
+    const uint64_t target_group=i2_s?0:group;
+    value.target_type = structural ? GGML_TYPE_IDXEXEC_STRUCT32 : target_group==0 ? GGML_TYPE_IDXEXEC_MASK32_F32T :
+        target_group==16 ? GGML_TYPE_IDXEXEC_MASK32_S16 : target_group==32 ? GGML_TYPE_IDXEXEC_MASK32_S32 :
+        target_group==64 ? GGML_TYPE_IDXEXEC_MASK32_S64 : target_group==128 ? GGML_TYPE_IDXEXEC_MASK32_S128 :
+        GGML_TYPE_IDXEXEC_MASK32;
+    value.scale_group=target_group;
     value.n = n;
     value.k = k;
     value.experts = experts;
@@ -262,9 +295,10 @@ bool make_tensor_spec(const gguf_context * gguf, int64_t tensor_id,
         if (!mul_u64(experts, tiles, &tile_count) ||
         !mul_u64(tile_count, k / 4, &target_codes_bytes) ||
         !mul_u64(target_codes_bytes, 32, &target_codes_bytes) ||
-        !mul_u64(tile_count, k / 256, &target_scales_bytes) ||
-        !mul_u64(target_scales_bytes, 64, &target_scales_bytes) ||
+        (!i2_s && (!mul_u64(tile_count, k / group, &target_scales_bytes) ||
+        !mul_u64(target_scales_bytes, 64, &target_scales_bytes))) ||
         target_codes_bytes > SIZE_MAX || target_scales_bytes > SIZE_MAX - target_codes_bytes) return false;
+    if(i2_s){if(target_codes_bytes>SIZE_MAX-4)return false;target_scales_bytes=4;}
     value.source_codes_bytes = source_codes_bytes;
     value.target_codes_bytes = target_codes_bytes;
     value.target_scales_bytes = target_scales_bytes;
@@ -348,7 +382,8 @@ bool append_converted_tensor(std::ifstream & input, std::fstream & output,
     if (!seek_read(input, spec.source_offset, source.data(), source.size())) return false;
     const size_t tiles = size_t(spec.n / 32 + (spec.n % 32 != 0));
     const size_t quartets = size_t(spec.k / 4);
-    const size_t groups = size_t(spec.k / 256);
+    const size_t groups = spec.scale_group?size_t(spec.k/spec.scale_group):0;
+    if(!spec.scale_group)std::memcpy(scales.data(),source.data()+source.size()-32,4);
     const bool structural = spec.target_type == GGML_TYPE_IDXEXEC_STRUCT32;
     for (size_t expert = 0; expert < size_t(spec.experts); ++expert) {
         for (size_t tile = 0; tile < tiles; ++tile) {
@@ -415,18 +450,29 @@ bool append_converted_tensor(std::ifstream & input, std::fstream & output,
     return output.good();
 }
 
-bool i2_s_scale_is_exact_f16(std::ifstream & input, const TensorSpec & spec) {
-    if (spec.source_bytes < 32 || spec.source_offset > UINT64_MAX - spec.source_bytes) {
-        return false;
+// Preflight only the new source variants. Keep original input bytes intact.
+bool new_source_exact(std::ifstream & input, const TensorSpec & spec) {
+    if (spec.source_type == GGML_TYPE_I2_S) {
+        uint32_t bits=0;
+        return spec.source_bytes>=32 && spec.source_offset<=UINT64_MAX-spec.source_bytes &&
+            seek_read(input,spec.source_offset+spec.source_bytes-32,&bits,4) && (bits&0x7f800000u)!=0x7f800000u;
     }
-    float scale = 0.0f;
-    if (!seek_read(input, spec.source_offset + spec.source_bytes - 32,
-                &scale, sizeof(scale)) || !std::isfinite(scale) || scale < 0.0f) {
-        return false;
-    }
-    const ggml_fp16_t half = ggml_fp32_to_fp16(scale);
-    const float round_trip = ggml_fp16_to_fp32(half);
-    return std::memcmp(&scale, &round_trip, sizeof(scale)) == 0;
+    const bool ptq1=spec.source_type==GGML_TYPE_PTQ1_0;
+    if(spec.source_type!=GGML_TYPE_Q2_0 && spec.source_type!=GGML_TYPE_PQ2_0 && !ptq1)return true;
+    if(spec.source_offset>UINT64_MAX-spec.source_bytes)return false;
+    const size_t step=ptq1?28:2+spec.scale_group/4;
+    if(spec.source_bytes%step)return false;
+    // Buffered streaming, no full-tensor extra copy during preflight.
+    std::array<uint8_t,34*4096> buf{};
+    const size_t chunk=(buf.size()/step)*step;
+    for(uint64_t off=0;off<spec.source_bytes;){
+        const size_t n=size_t(std::min<uint64_t>(chunk,spec.source_bytes-off));
+        if(!seek_read(input,spec.source_offset+off,buf.data(),n))return false;
+        for(size_t p=0;p<n;p+=step){const uint16_t d=read_u16(buf.data()+p+(ptq1?26:0));
+            if((d&0x7c00u)==0x7c00u)return false;
+            if(!ptq1&&(d&0x7fffu))for(size_t j=2;j<step;++j){const unsigned v=buf[p+j];if(v&(v>>1)&0x55u)return false;}
+        }off+=n;
+    }return true;
 }
 
 } // namespace
@@ -447,8 +493,8 @@ int main(int argc, char ** argv) {
     if (effective_argc == 2 && std::strcmp(argv[1 + arg_offset], "--help") == 0) {
         std::printf("usage: llama-idxexec-convert [--strict-native] INPUT.gguf OUTPUT.gguf [--tq2-code-map n0p0]\n"
                     "Converts supported TQ1_0, TQ2_0, legacy Pair-v6, STQ1_0,\n"
-                    "I2_S, and I2_V_4 weight tensors to standalone Mask32/Struct32.\n"
-                    "I2_S scales must be exactly representable in FP16. TQ2_0 requires\n"
+                    "I2_S, I2_V_4, Q2_0, PQ2_0 and PTQ1_0 weight tensors to standalone Mask32/Struct32.\n"
+                    "I2_S preserves FP32 scale; Q2_0/PQ2_0/PTQ1_0 preserve FP16 groups. TQ2_0 requires\n"
                     "the model-specific ternary code map. Other tensors are copied.\n"
                     "Strict mode rejects any unconverted supported-family non-embedding tensor.\n"
                     "Verification: llama-idxexec-convert --verify [--strict-native] INPUT.gguf OUTPUT.gguf\n");
@@ -550,10 +596,9 @@ int main(int argc, char ** argv) {
         const bool lookup = is_row_lookup_tensor(tensor_name);
         bool did_convert = false;
         if (!lookup && make_tensor_spec(gguf.get(), i, input_data_offset, tq2_map_ptr, &spec)) {
-            if (spec.source_type == GGML_TYPE_I2_S &&
-                !i2_s_scale_is_exact_f16(input, spec)) {
+            if (!new_source_exact(input, spec)) {
                 std::fprintf(stderr,
-                        "preserving I2_S tensor %s: tensor scale is not exactly representable in FP16\n",
+                        "preserving tensor %s: nonfinite scale, nonternary +2 code, or invalid source payload\n",
                         tensor_name);
             } else {
                 converted.push_back(spec);
@@ -563,7 +608,10 @@ int main(int argc, char ** argv) {
         const bool source_ternary = spec.source_type == GGML_TYPE_TQ1_0 ||
             spec.source_type == GGML_TYPE_TQ2_0 || spec.source_type == GGML_TYPE_STQ1_0 ||
             spec.source_type == GGML_TYPE_I2_S || spec.source_type == GGML_TYPE_I2_V_4 ||
-            spec.source_type == GGML_TYPE_IDXEXEC_RESERVED_152;
+            spec.source_type == GGML_TYPE_IDXEXEC_RESERVED_152 ||
+            spec.source_type == GGML_TYPE_Q2_0 || spec.source_type == GGML_TYPE_PQ2_0 || spec.source_type == GGML_TYPE_PTQ1_0 ||
+            spec.source_type == GGML_TYPE_Q2_MASK32_0 || spec.source_type == GGML_TYPE_T3P5_0 ||
+            spec.source_type == GGML_TYPE_T3B8_0 || spec.source_type == GGML_TYPE_T3P20_0;
         if (strict_native && source_ternary && !lookup && !did_convert) {
             std::fprintf(stderr,
                 "strict-native: tensor %s (type %d) cannot be converted losslessly; no output written\n",

@@ -5593,6 +5593,29 @@ static bool validate_e_e8m0(uint8_t e, size_t i) {
     }
 
 bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbytes) {
+    // Scale variants use the same disjoint P/N codes, followed by either
+    // FP16 group scales or one tensor-wide FP32 scale. Check the entire payload.
+    if (type == GGML_TYPE_IDXEXEC_MASK32_S64 || type == GGML_TYPE_IDXEXEC_MASK32_S128 ||
+        type == GGML_TYPE_IDXEXEC_MASK32_F32T || type == GGML_TYPE_IDXEXEC_MASK32_S32 ||
+        type == GGML_TYPE_IDXEXEC_MASK32_S16) {
+        const bool tensor_scale = type == GGML_TYPE_IDXEXEC_MASK32_F32T;
+        const size_t footer = tensor_scale ? 4 : 0;
+        const size_t group = (size_t)ggml_blck_size(type);
+        const size_t tile_bytes = 32 * ggml_type_size(type);
+        if (!data || nbytes <= footer || (nbytes-footer)%tile_bytes) return false;
+        const uint8_t * bytes = (const uint8_t *)data;
+        const size_t codes = ((nbytes-footer)/tile_bytes)*(group*8);
+        for (size_t i=0;i<codes;++i) if (bytes[i] & (bytes[i]>>4) & 15u) return false;
+        if (tensor_scale) {
+            uint32_t bits; memcpy(&bits,bytes+codes,4);
+            return (bits & 0x7f800000u) != 0x7f800000u;
+        }
+        for (size_t i=codes;i<nbytes;i+=2) {
+            uint16_t bits; memcpy(&bits,bytes+i,2);
+            if ((bits & 0x7c00u)==0x7c00u) return false;
+        }
+        return true;
+    }
     // These are full tiled tensors: [all codes][all scales], not row blocks.
     if (type == GGML_TYPE_IDXEXEC_MASK32 || type == GGML_TYPE_IDXEXEC_STRUCT32) {
         if (!data || nbytes == 0 || nbytes % 2112 != 0) return false;
