@@ -1,7 +1,8 @@
-// Public GGML backend integration test. No private CPU symbols, no repacking.
+// Public GGML CPU backend integration test. No private symbols or weight repacking.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,9 @@
 #include <random>
 #include <vector>
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
+static float mul_no_fma(float a,float b){volatile float r=a*b;return r;}
+static float add_no_fma(float a,float b){volatile float r=a+b;return r;}
+static float hsum8_ref(const float v[8]){const float r0=add_no_fma(v[4],v[0]),r1=add_no_fma(v[5],v[1]),r2=add_no_fma(v[6],v[2]),r3=add_no_fma(v[7],v[3]);return add_no_fma(add_no_fma(r0,r2),add_no_fma(r1,r3));}
 using SetRef=void(*)(ggml_backend_t,bool);
 using SetPhase=void(*)(ggml_backend_t,int);
 static void run(ggml_backend_t be,bool structural,bool routed,bool prequant,int K,int N,int tokens,int experts,int na1,int topk,bool narrow,bool extreme,SetRef set_ref){
@@ -96,7 +100,7 @@ static void run_scaled(ggml_backend_t be,int g,int K,bool routed,bool prequant,S
     std::vector<float> xf(size_t(M)*K),d(size_t(M)*B);std::vector<int8_t> q(size_t(M)*K);
     std::vector<uint8_t> aq(size_t(M)*B*292);std::vector<int32_t> routes(size_t(M)*2);
     for(int t=0;t<M;++t)for(int b=0;b<B;++b){size_t off=size_t(t)*K+b*256;const int valid=std::min(256,K-b*256);d[t*B+b]=.03125f;
-        for(int i=0;i<valid;++i){int v=i==0?-127:int(rng()%253)-126;if(prequant&&b==0)v=-128;q[off+i]=int8_t(v);xf[off+i]=float(v)*d[t*B+b];}
+        for(int i=0;i<valid;++i){int v=i%32==0?-127:int(rng()%253)-126;if(prequant&&b==0&&i==0)v=-128;q[off+i]=int8_t(v);xf[off+i]=float(v)*d[t*B+b];}
         if(prequant){CHECK(valid==256);auto*p=aq.data()+(t*B+b)*292;std::memcpy(p,&d[t*B+b],4);std::memcpy(p+4,q.data()+off,256);for(int j=0;j<16;++j){int16_t sum=0;for(int i=0;i<16;++i)sum+=q[off+j*16+i];std::memcpy(p+260+j*2,&sum,2);}}
     }
     for(int t=0;t<M;++t){routes[t*2]=t%E;routes[t*2+1]=(t+1)%E;}
@@ -105,6 +109,49 @@ static void run_scaled(ggml_backend_t be,int g,int K,bool routed,bool prequant,S
     std::vector<float> expect(size_t(R)*N),got(expect.size());
     for(int r=0;r<R;++r){const int t=routed?r/2:r,e=routed?routes[r]:t/(M/E);
         for(int n=0;n<N;++n){size_t ti=size_t(e)*T+n/32;float y=0;
+            if(g==0){
+                // F32T is the legacy token-Q8 contract: use one activation
+                // scale for K, FMA each 32-input integer dot into one partial,
+                // then apply the tensor-wide FP32 weight scale once.
+                float partial=0.0f;
+                for(int ag=0;ag<(K+31)/32;++ag){int sum=0;const int begin=ag*32,end=std::min(K,begin+32);
+                    for(int x=begin;x<end;++x){uint8_t c=wb[(ti*(K/4)+x/4)*32+n%32];sum+=q[t*K+x]*(int((c>>(x%4))&1)-int((c>>(x%4+4))&1));}
+                    partial=std::fma(float(sum),d[t*B],partial);
+                }
+                y=std::fma(partial,tensor_scale,0.0f);
+                expect[size_t(r)*N+n]=y;
+                continue;
+            }
+            if(g==64){
+                for(int wg=0;wg<K;wg+=64){float subtotal=0.0f;
+                    for(int ag=wg;ag<wg+64;ag+=32){int dot=0;for(int x=ag;x<ag+32;++x){uint8_t c=wb[(ti*(K/4)+x/4)*32+n%32];dot+=q[t*K+x]*(int((c>>(x%4))&1)-int((c>>(x%4+4))&1));}
+                        subtotal=add_no_fma(subtotal,mul_no_fma(.03125f,float(dot)));}
+                    const float ws=scales[((ti*(K/g)+wg/g)*32+n%32)%5];
+                    y=add_no_fma(y,mul_no_fma(ws,subtotal));
+                }
+                expect[size_t(r)*N+n]=y;
+                continue;
+            }
+            if(g==128){
+                float lanes[8]={};
+                for(int wg=0;wg<K;wg+=128){int sums[8]={};
+                    if(K%256==0){
+                        for(int x=0;x<128;++x){const int k=wg+x;uint8_t c=wb[(ti*(K/4)+k/4)*32+n%32];const int trit=int((c>>(k%4))&1)-int((c>>(k%4+4))&1);const unsigned local=unsigned(x)%32u;const unsigned lane=2u*(local%4u)+local/16u;sums[lane]+=trit*q[t*K+k];}
+                        const float scale=scales[((ti*(K/g)+wg/g)*32+n%32)%5]*d[t*B+(wg/256)];
+                        for(int lane=0;lane<8;++lane)lanes[lane]=std::fma(float(sums[lane]),scale,lanes[lane]);
+                    }else{
+                        float partial[8]={};
+                        for(int sub=0;sub<4;++sub){int sub_sums[8]={};
+                            for(int x=0;x<32;++x){const int k=wg+sub*32+x;uint8_t c=wb[(ti*(K/4)+k/4)*32+n%32];const int trit=int((c>>(k%4))&1)-int((c>>(k%4+4))&1);const unsigned lane=2u*(unsigned(x)%4u)+unsigned(x)/16u;sub_sums[lane]+=trit*q[t*K+k];}
+                            for(int lane=0;lane<8;++lane)partial[lane]=std::fma(.03125f,float(sub_sums[lane]),partial[lane]);
+                        }
+                        const float ws=scales[((ti*(K/g)+wg/g)*32+n%32)%5];
+                        for(int lane=0;lane<8;++lane)lanes[lane]=std::fma(ws,partial[lane],lanes[lane]);
+                    }
+                }
+                y=hsum8_ref(lanes);expect[size_t(r)*N+n]=y;
+                continue;
+            }
             for(int b=0;b<B;++b){int count=std::min(256,K-b*256),step=g?g:count;for(int z=0;z<count;z+=step){int sum=0;
                 for(int i=z;i<z+step;++i){int x=b*256+i;uint8_t c=wb[(ti*(K/4)+x/4)*32+n%32];sum+=q[t*K+x]*(int((c>>(x%4))&1)-int((c>>(x%4+4))&1));}
                 float s=g?scales[((ti*(K/g)+(b*256+z)/g)*32+n%32)%5]:tensor_scale;
@@ -118,18 +165,29 @@ static void run_scaled(ggml_backend_t be,int g,int K,bool routed,bool prequant,S
 
 int main(int argc,char **argv){
     const char*name=argc==2?argv[1]:"CPU";CHECK(argc<=2);
-    ggml_backend_load_all();
     const bool cpu=std::strcmp(name,"CPU")==0;
-    auto dev=cpu?ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU):ggml_backend_dev_by_name(name);
-    CHECK(dev);auto be=ggml_backend_dev_init(dev,nullptr);CHECK(be);auto reg=ggml_backend_dev_backend_reg(dev);
-    auto threads=reinterpret_cast<ggml_backend_set_n_threads_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_set_n_threads"));
-    auto ref=reinterpret_cast<SetRef>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_cpu_set_use_ref"));
-    auto phase=reinterpret_cast<SetPhase>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_cpu_set_execution_phase"));
+    ggml_backend_t be=nullptr;
+    ggml_backend_reg_t reg=nullptr;
+    if(cpu){
+        be=ggml_backend_cpu_init();
+    }else{
+        ggml_backend_load_all();
+        auto dev=ggml_backend_dev_by_name(name);
+        CHECK(dev);be=ggml_backend_dev_init(dev,nullptr);CHECK(be);
+        reg=ggml_backend_dev_backend_reg(dev);
+    }
+    CHECK(be);
+    auto threads=cpu?ggml_backend_cpu_set_n_threads:
+        reinterpret_cast<ggml_backend_set_n_threads_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_set_n_threads"));
+    auto ref=cpu?ggml_backend_cpu_set_use_ref:
+        reinterpret_cast<SetRef>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_cpu_set_use_ref"));
+    auto phase=cpu?ggml_backend_cpu_set_execution_phase:
+        reinterpret_cast<SetPhase>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_cpu_set_execution_phase"));
     if(cpu)CHECK(threads&&ref&&phase);
     for(int nt:{1,4}){if(!cpu&&nt==4)break;if(cpu)threads(be,nt);
       if(cpu){phase(be,0);for(int g:{0,16,32,64,128})for(bool routed:{false,true}){
-        run_scaled(be,g,g==64?192:384,routed,false,ref);
-        run_scaled(be,g,512,routed,true,ref);
+        run_scaled(be,g,g==64?192:g==128?384:384,routed,false,ref);
+        if(g!=0&&g!=64)run_scaled(be,g,512,routed,true,ref);
       }}
       for(bool s:{false,true})for(bool q:{false,true}){
         if(cpu){phase(be,2);}

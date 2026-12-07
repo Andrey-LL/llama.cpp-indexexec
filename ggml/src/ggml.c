@@ -915,6 +915,30 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size = 6,
         .is_quantized = true,
     },
+    [GGML_TYPE_IDXEXEC_MASK32_S128_Q8_0] = {
+        .type_name = "idxexec_mask32_s128_q8_0",
+        .blck_size = 128,
+        .type_size = 34,
+        .is_quantized = true,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_TOKEN_Q8] = {
+        .type_name = "idxexec_mask32_token_q8",
+        .blck_size = 256,
+        .type_size = 66,
+        .is_quantized = true,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_Q8_0] = {
+        .type_name = "idxexec_mask32_q8_0",
+        .blck_size = 256,
+        .type_size = 66,
+        .is_quantized = true,
+    },
+    [GGML_TYPE_IDXEXEC_MASK32_TQ12_Q8_K] = {
+        .type_name = "idxexec_mask32_tq12_q8_k",
+        .blck_size = 256,
+        .type_size = 66,
+        .is_quantized = true,
+    },
     [GGML_TYPE_IDXEXEC_MASK32] = {
         .type_name                = "idxexec_mask32",
         .blck_size                = 256,
@@ -1432,7 +1456,11 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
          tensor->type == GGML_TYPE_IDXEXEC_MASK32_S128 ||
          tensor->type == GGML_TYPE_IDXEXEC_MASK32_F32T ||
          tensor->type == GGML_TYPE_IDXEXEC_MASK32_S32 ||
-         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S16)) {
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S16 ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S128_Q8_0 ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_TOKEN_Q8 ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_Q8_0 ||
+         tensor->type == GGML_TYPE_IDXEXEC_MASK32_TQ12_Q8_K)) {
         const bool tensor_scale = tensor->type == GGML_TYPE_IDXEXEC_MASK32_F32T;
         const uint64_t group = (uint64_t) ggml_blck_size(tensor->type);
         const uint64_t tile_bytes = 32 * (uint64_t) ggml_type_size(tensor->type);

@@ -357,6 +357,10 @@ class GGUFReader:
                 GGMLQuantizationType.IDXEXEC_MASK32_F32T,
                 GGMLQuantizationType.IDXEXEC_MASK32_S32,
                 GGMLQuantizationType.IDXEXEC_MASK32_S16,
+                GGMLQuantizationType.IDXEXEC_MASK32_S128_Q8_0,
+                GGMLQuantizationType.IDXEXEC_MASK32_TOKEN_Q8,
+                GGMLQuantizationType.IDXEXEC_MASK32_Q8_0,
+                GGMLQuantizationType.IDXEXEC_MASK32_TQ12_Q8_K,
             )
             if idxexec_tiled:
                 byte_shape = quant_shape_to_byte_shape(np_dims, ggml_type)

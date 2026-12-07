@@ -5403,6 +5403,10 @@ class GGMLQuantizationType(IntEnum):
     IDXEXEC_MASK32_F32T = 157
     IDXEXEC_MASK32_S32 = 158
     IDXEXEC_MASK32_S16 = 159
+    IDXEXEC_MASK32_S128_Q8_0 = 160
+    IDXEXEC_MASK32_TOKEN_Q8 = 161
+    IDXEXEC_MASK32_Q8_0 = 162
+    IDXEXEC_MASK32_TQ12_Q8_K = 163
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -5626,6 +5630,10 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.IDXEXEC_MASK32_F32T: (128, 32),
     GGMLQuantizationType.IDXEXEC_MASK32_S32: (32, 10),
     GGMLQuantizationType.IDXEXEC_MASK32_S16: (16, 6),
+    GGMLQuantizationType.IDXEXEC_MASK32_S128_Q8_0: (128, 34),
+    GGMLQuantizationType.IDXEXEC_MASK32_TOKEN_Q8: (256, 66),
+    GGMLQuantizationType.IDXEXEC_MASK32_Q8_0: (256, 66),
+    GGMLQuantizationType.IDXEXEC_MASK32_TQ12_Q8_K: (256, 66),
 }
 
 

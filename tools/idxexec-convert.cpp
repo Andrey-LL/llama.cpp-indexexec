@@ -263,9 +263,16 @@ bool make_tensor_spec(const gguf_context * gguf, int64_t tensor_id,
     value.id = tensor_id;
     value.source_type = source_type;
     const uint64_t target_group=i2_s?0:group;
-    value.target_type = structural ? GGML_TYPE_IDXEXEC_STRUCT32 : target_group==0 ? GGML_TYPE_IDXEXEC_MASK32_F32T :
-        target_group==16 ? GGML_TYPE_IDXEXEC_MASK32_S16 : target_group==32 ? GGML_TYPE_IDXEXEC_MASK32_S32 :
-        target_group==64 ? GGML_TYPE_IDXEXEC_MASK32_S64 : target_group==128 ? GGML_TYPE_IDXEXEC_MASK32_S128 :
+    value.target_type = structural ? GGML_TYPE_IDXEXEC_STRUCT32 :
+        (tq1 || tq2) ? GGML_TYPE_IDXEXEC_MASK32_TQ12_Q8_K :
+        i2_v4 ? GGML_TYPE_IDXEXEC_MASK32_TOKEN_Q8 :
+        pair_v6 ? GGML_TYPE_IDXEXEC_MASK32_Q8_0 :
+        ptq1 ? GGML_TYPE_IDXEXEC_MASK32_S128_Q8_0 :
+        target_group==0 ? GGML_TYPE_IDXEXEC_MASK32_F32T :
+        target_group==16 ? GGML_TYPE_IDXEXEC_MASK32_S16 :
+        target_group==32 ? GGML_TYPE_IDXEXEC_MASK32_S32 :
+        target_group==64 ? GGML_TYPE_IDXEXEC_MASK32_S64 :
+        target_group==128 ? GGML_TYPE_IDXEXEC_MASK32_S128 :
         GGML_TYPE_IDXEXEC_MASK32;
     value.scale_group=target_group;
     value.n = n;
