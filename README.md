@@ -38,10 +38,6 @@ For TQ2_0 input, supply the exact model-specific `--tq2-code-map` (four symbols 
 
 This converter accepts GGUF, not arbitrary model containers. Custom `.ttf` packages are outside its scope; they may contain model-specific graphs, side tensors and tensor names that standard GGUF readers do not accept. In particular, converting only the ternary matrices would not make a TTS package runnable by this Runtime.
 
-
-
-The converter selects source-specific GGUF execution-contract IDs for formats whose stock activation quantizer or FP32 reduction differs. The IDs do not change the packed ternary weight bytes. See the [conversion contract table](docs/idxexec-convert.md); use the matching IndexExec package and preserve each output tensor type ID.
-
 ## Run
 
 ```sh

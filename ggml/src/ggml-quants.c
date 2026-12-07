@@ -5597,9 +5597,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
     // FP16 group scales or one tensor-wide FP32 scale. Check the entire payload.
     if (type == GGML_TYPE_IDXEXEC_MASK32_S64 || type == GGML_TYPE_IDXEXEC_MASK32_S128 ||
         type == GGML_TYPE_IDXEXEC_MASK32_F32T || type == GGML_TYPE_IDXEXEC_MASK32_S32 ||
-        type == GGML_TYPE_IDXEXEC_MASK32_S16 || type == GGML_TYPE_IDXEXEC_MASK32_S128_Q8_0 ||
-        type == GGML_TYPE_IDXEXEC_MASK32_TOKEN_Q8 || type == GGML_TYPE_IDXEXEC_MASK32_Q8_0 ||
-        type == GGML_TYPE_IDXEXEC_MASK32_TQ12_Q8_K) {
+        type == GGML_TYPE_IDXEXEC_MASK32_S16) {
         const bool tensor_scale = type == GGML_TYPE_IDXEXEC_MASK32_F32T;
         const size_t footer = tensor_scale ? 4 : 0;
         const size_t group = (size_t)ggml_blck_size(type);
@@ -5630,7 +5628,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         for (size_t i = codes; i < nbytes; i += 2) {
             uint16_t scale;
             memcpy(&scale, bytes + i, 2);
-            if ((scale & 0x7c00u) == 0x7c00u || scale > 0x8000u) return false;
+            if ((scale & 0x7c00u) == 0x7c00u) return false;
         }
         return true;
     }

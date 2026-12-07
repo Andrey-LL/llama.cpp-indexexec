@@ -18,11 +18,7 @@ def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantization
                       GGMLQuantizationType.IDXEXEC_MASK32_S128,
                       GGMLQuantizationType.IDXEXEC_MASK32_F32T,
                       GGMLQuantizationType.IDXEXEC_MASK32_S32,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S16,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S128_Q8_0,
-                      GGMLQuantizationType.IDXEXEC_MASK32_TOKEN_Q8,
-                      GGMLQuantizationType.IDXEXEC_MASK32_Q8_0,
-                      GGMLQuantizationType.IDXEXEC_MASK32_TQ12_Q8_K):
+                      GGMLQuantizationType.IDXEXEC_MASK32_S16):
         # These tensors are tiled across output rows, so a partial final tile
         # occupies the same physical size as a full 32-row tile. Return the
         # flattened physical payload shape; the original logical dimensions
@@ -57,11 +53,7 @@ def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizati
                       GGMLQuantizationType.IDXEXEC_MASK32_S128,
                       GGMLQuantizationType.IDXEXEC_MASK32_F32T,
                       GGMLQuantizationType.IDXEXEC_MASK32_S32,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S16,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S128_Q8_0,
-                      GGMLQuantizationType.IDXEXEC_MASK32_TOKEN_Q8,
-                      GGMLQuantizationType.IDXEXEC_MASK32_Q8_0,
-                      GGMLQuantizationType.IDXEXEC_MASK32_TQ12_Q8_K):
+                      GGMLQuantizationType.IDXEXEC_MASK32_S16):
         raise ValueError(
             f"{quant_type.name} is output-tiled; preserve its logical GGUF shape "
             "with GGUFWriter.add_tensor_info and provide the physical byte payload"

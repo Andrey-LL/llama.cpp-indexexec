@@ -450,12 +450,7 @@ extern "C" {
         GGML_TYPE_IDXEXEC_MASK32_F32T = 157,
         GGML_TYPE_IDXEXEC_MASK32_S32 = 158,
         GGML_TYPE_IDXEXEC_MASK32_S16 = 159,
-        // Numerical-contract aliases: same packed Mask32 payload, source-specific activation quantization.
-        GGML_TYPE_IDXEXEC_MASK32_S128_Q8_0 = 160, // Same bytes as S128; Q8_0 activations (PTQ1_0 source)
-        GGML_TYPE_IDXEXEC_MASK32_TOKEN_Q8 = 161,  // Same bytes as Mask32; token-wide symmetric Q8 (I2_V_4 source)
-        GGML_TYPE_IDXEXEC_MASK32_Q8_0 = 162,      // Same bytes as Mask32; Q8_0 activations (Pair-v6 source)
-        GGML_TYPE_IDXEXEC_MASK32_TQ12_Q8_K = 163, // Same bytes as Mask32; stock TQ1/TQ2 Q8_K arithmetic contract
-        GGML_TYPE_COUNT   = 164,
+        GGML_TYPE_COUNT   = 160,
     };
 
     // precision

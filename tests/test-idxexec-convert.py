@@ -89,7 +89,7 @@ def check_group_formats(converter: Path, root: Path) -> None:
     for qt,group,block_bytes,target in (
         (Q.Q2_0,64,18,Q.IDXEXEC_MASK32_S64),
         (Q.PQ2_0,128,34,Q.IDXEXEC_MASK32_S128),
-        (Q.PTQ1_0,128,28,Q.IDXEXEC_MASK32_S128_Q8_0),
+        (Q.PTQ1_0,128,28,Q.IDXEXEC_MASK32_S128),
     ):
         E,N,K=2,33,3*group
         original=np.empty((E,N,3,block_bytes),dtype=np.uint8)
@@ -176,11 +176,11 @@ def main() -> int:
         source_tensors = {tensor.name: tensor for tensor in GGUFReader(source).tensors}
         converted = {tensor.name: tensor for tensor in GGUFReader(output).tensors}
         expected = {
-            "blk.0.ffn_up.weight": (int(Q.IDXEXEC_MASK32_TQ12_Q8_K), 4 * 4224),  # E=2, N=33 partial tiles.
-            "blk.0.ffn_down.weight": (int(Q.IDXEXEC_MASK32_TQ12_Q8_K), 4224),
+            "blk.0.ffn_up.weight": (int(Q.IDXEXEC_MASK32), 4 * 4224),  # E=2, N=33 partial tiles.
+            "blk.0.ffn_down.weight": (int(Q.IDXEXEC_MASK32), 4224),
             "blk.0.ffn_gate.weight": (int(Q.IDXEXEC_MASK32_F32T), 2052),
-            "blk.0.attn_q.weight": (int(Q.IDXEXEC_MASK32_TOKEN_Q8), 2112),
-            "blk.0.attn_k.weight": (int(Q.IDXEXEC_MASK32_Q8_0), 2112),
+            "blk.0.attn_q.weight": (int(Q.IDXEXEC_MASK32), 2112),
+            "blk.0.attn_k.weight": (int(Q.IDXEXEC_MASK32), 2112),
             "blk.0.attn_v.weight": (int(Q.IDXEXEC_STRUCT32), 2112),
         }
         for name, (type_id, size) in expected.items():

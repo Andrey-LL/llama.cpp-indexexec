@@ -14,19 +14,14 @@ The output path must not exist for conversion. Verification rebuilds the output
 from the input and checks that every output byte matches. Use the same TQ2 map
 for conversion and verification.
 
-| Source tensor type | Output type (GGUF ID) | Q8 activation contract |
+| Source tensor type | Output type | Conditions |
 | --- | --- | --- |
-| TQ1_0 | Mask32_TQ12_Q8_K (163) | Q8_K; stock TQ1 floating lane-reduction schedule |
-| TQ2_0 | Mask32_TQ12_Q8_K (163) | Q8_K; stock TQ2 floating lane-reduction schedule; explicit model-specific code map required |
-| Q2_0 | Mask32_S64 (155) | Q8_0 |
-| PQ2_0 | Mask32_S128 (156) | Q8_K when K is divisible by 256; otherwise Q8_0 |
-| PTQ1_0 | Mask32_S128_Q8_0 (160) | Q8_0 |
-| Legacy Pair-v6 (type 152) | Mask32_Q8_0 (162) | Q8_0; K multiple of 256 and complete 32-output tiles |
-| I2_S | Mask32_F32T (157) | Token-wide symmetric Q8; exact FP32 tensor scale is retained |
-| I2_V_4 | Mask32_TOKEN_Q8 (161) | Token-wide symmetric Q8; source weight scale is implicit 1.0 |
-| STQ1_0 | Struct32 (153) | Q8_K |
-
-All rows also require K to satisfy the source format's scale-group and block constraints. The Q8 activation type is part of the execution contract, separate from the packed weight layout. Types 160–163 preserve that contract while retaining the same physical code/scale payload as the corresponding Mask32 scale layout. The optional L1-Q8 and lower-bit activation modes are not stock-parity comparisons.
+| TQ1_0 | IDXEXEC_MASK32 | K is a multiple of 256 |
+| TQ2_0 | IDXEXEC_MASK32 | K is a multiple of 256; an explicit model-specific map is required |
+| Legacy Pair-v6 (type 152) | IDXEXEC_MASK32 | K is a multiple of 256; N must contain complete 32-output tiles |
+| I2_S | IDXEXEC_MASK32 | K is a multiple of 256; tensor-wide FP32 scale must round-trip exactly through FP16 |
+| I2_V_4 | IDXEXEC_MASK32 | K is a multiple of 256; source scale is implicit 1.0 |
+| STQ1_0 | IDXEXEC_STRUCT32 | K is a multiple of 256 |
 
 The TQ2 map contains four symbols, one per packed two-bit code: `n` means -1,
 `0` means zero, and `p` means +1. It must include all three values. For example,
@@ -38,7 +33,8 @@ its physical payload is padded to 32 lanes. Their physical byte size is
 `experts * ceil(N / 32) * (K / 256) * 2112`. GGUF readers must use the logical
 tensor shape for operations and this physical size for storage.
 
-I2_S uses Mask32_F32T: its original tensor-wide FP32 weight scale is stored
-as FP32 and is never converted through FP16. Token and position embedding
-tensors remain in their source type because they use row-lookup operations.
-Split GGUF inputs are not supported by this single-file converter.
+If an I2_S scale is not exactly representable in FP16, the converter preserves
+that tensor in its source type instead of changing its scale. Token and
+position embedding tensors remain in their source type because they use row
+lookup operations. Split GGUF inputs are not supported by this single-file
+converter.
