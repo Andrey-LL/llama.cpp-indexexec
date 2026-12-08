@@ -195,7 +195,12 @@ llama_option_depr(WARNING     LLAMA_CANN                GGML_CANN)
 llama_option_depr(WARNING     LLAMA_CURL)
 
 include("cmake/license.cmake")
-license_add_file("llama.cpp" "LICENSE")
+license_add_file("IndexExec project contributions (Apache-2.0)" "LICENSE")
+license_add_file("GGML source snapshot (MIT)" "licenses/LICENSE-GGML-MIT.txt")
+
+install(FILES LICENSE NOTICE THIRD_PARTY_NOTICES.md
+              licenses/LICENSE-GGML-MIT.txt
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/llama.cpp-indexexec)
 
 #
 # 3rd-party

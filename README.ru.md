@@ -49,4 +49,4 @@ GGML_CPU_INDEXEXEC_ACT_DECODE=q8 \
 
 ## Происхождение и лицензия
 
-Производная от [llama.cpp](https://github.com/ggml-org/llama.cpp), включая [форк PrismML](https://github.com/PrismML-Eng/llama.cpp), с подключением [IndexExec](https://github.com/Andrey-LL/indexexec). Сохраняются `AUTHORS`, `LICENSE`, `licenses/`, лицензии vendor-компонентов и атрибуция upstream. Код под MIT остаётся под MIT; прочие компоненты сохраняют собственные лицензии. См. [происхождение исходников](docs/UPSTREAM.md).
+Оригинальные изменения интеграции IndexExec в Runtime и документация проекта распространяются по Apache-2.0. Унаследованный код llama.cpp, PrismML, GGML и сторонние компоненты сохраняют свои исходные лицензии и уведомления. Исходный корневой текст лицензии GGML MIT сохранён в [`licenses/LICENSE-GGML-MIT.txt`](licenses/LICENSE-GGML-MIT.txt); прочие лицензии остаются в исходных и vendor-каталогах. См. [`NOTICE`](NOTICE), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) и [происхождение исходников](docs/UPSTREAM.md).

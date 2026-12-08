@@ -50,4 +50,4 @@ Native ternary CPU execution is the intended release scope. CUDA acceleration of
 
 ## Attribution and license
 
-Derived from [llama.cpp](https://github.com/ggml-org/llama.cpp), including [PrismML's fork](https://github.com/PrismML-Eng/llama.cpp), and uses [IndexExec](https://github.com/Andrey-LL/indexexec). Retain `AUTHORS`, `LICENSE`, `licenses/`, vendor notices and upstream attribution. MIT-licensed code remains under MIT; other components retain their own licenses. See [upstream provenance](docs/UPSTREAM.md).
+Derived from [llama.cpp](https://github.com/ggml-org/llama.cpp), including [PrismML's fork](https://github.com/PrismML-Eng/llama.cpp), and uses [IndexExec](https://github.com/Andrey-LL/indexexec). Original IndexExec-specific runtime integration contributions and project documentation are licensed under Apache-2.0. Inherited llama.cpp, PrismML, GGML and third-party code remains under its respective original license. The audited GGML MIT license is preserved at [`licenses/LICENSE-GGML-MIT.txt`](licenses/LICENSE-GGML-MIT.txt). See [`NOTICE`](NOTICE), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and [upstream provenance](docs/UPSTREAM.md).
