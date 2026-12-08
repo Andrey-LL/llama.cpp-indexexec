@@ -8,9 +8,9 @@ The imported source history does not identify a verified upstream base commit. T
 
 ## Paired release source
 
-The paired release is maintained on the `private-seed/1.0` branch in both repositories. The current cleanup commits are based on the audited heads IndexExec `637701df2f7df9b03d117dbfde9267a9d3c98bdf` and Runtime `7d862a0f8c147bdf23415bbd553bc89125a8b5d4`; use the branch heads for the resulting source pair.
+The paired release source snapshot is IndexExec `9e2c3ec109fc388be758bfda2e6ecb89588fb4d0` with Runtime `6ffc12e9ab340bd2f911d509d11eb5dc1f8b92b7`, on the `private-seed/1.0` branch in each repository. Use these revisions together. Their GGML trees contain the same IndexExec implementation; three files differ only in comments or build declarations. This records the source pair, not a claim that arbitrary library and Runtime revisions are compatible.
 
-The bundled `ggml/` source is the corresponding IndexExec implementation. The runtime package check rejects a stock GGML package, but the pair must still be built and installed from matching source revisions. These hashes do not imply compatibility with arbitrary GGML or llama.cpp revisions.
+The bundled `ggml/` source is the corresponding IndexExec implementation. The runtime package check rejects a stock GGML package. These hashes do not imply compatibility with arbitrary GGML or llama.cpp revisions.
 
 ## Measurements
 
