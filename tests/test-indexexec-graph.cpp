@@ -167,6 +167,9 @@ static void run_native_storage_contracts(ggml_backend_t be) {
             auto *indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
             auto *get_rows = ggml_get_rows(ctx, weights, indices);
             auto *reshaped = ggml_reshape_2d(ctx, weights, 768, 11);
+            auto *partial_target_owner = ggml_new_tensor_2d(ctx, test.type, 256, 33);
+            auto *partial_target = ggml_reshape_2d(ctx, partial_target_owner, 768, 11);
+            auto *copy_partial_views = ggml_cpy(ctx, reshaped, partial_target);
             auto *native_source = ggml_new_tensor_2d(ctx, test.type, 256, 33);
             auto *native_target = ggml_new_tensor_2d(ctx, test.type, 256, 33);
             auto *copy_native = ggml_cpy(ctx, native_source, native_target);
@@ -179,6 +182,9 @@ static void run_native_storage_contracts(ggml_backend_t be) {
             CHECK(!ggml_backend_supports_op(be, outprod));
             CHECK(!ggml_backend_supports_op(be, get_rows));
             CHECK(!ggml_backend_supports_op(be, reshaped));
+            CHECK(ggml_nbytes(reshaped) == 0);
+            CHECK(ggml_nbytes(copy_partial_views) == 0);
+            CHECK(!ggml_backend_supports_op(be, copy_partial_views));
             CHECK(ggml_backend_supports_op(be, copy_native));
             CHECK(ggml_backend_supports_op(be, contiguous));
             CHECK(ggml_backend_supports_op(be, copy));

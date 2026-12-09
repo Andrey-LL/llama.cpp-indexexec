@@ -471,10 +471,13 @@ static bool ggml_backend_cpu_op_has_indexexec_native_type(const struct ggml_tens
 
 static bool ggml_backend_cpu_indexexec_copy_is_supported(const struct ggml_tensor * op) {
     const struct ggml_tensor * src0 = op->src[0];
-    return src0 && ggml_backend_cpu_is_indexexec_native_type(src0->type) &&
-        op->type == src0->type && ggml_are_same_shape(op, src0) &&
-        ggml_is_contiguous(op) && ggml_is_contiguous(src0) &&
-        ggml_nbytes(op) == ggml_nbytes(src0);
+    if (!src0 || !ggml_backend_cpu_is_indexexec_native_type(src0->type) ||
+        op->type != src0->type || !ggml_are_same_shape(op, src0) ||
+        !ggml_is_contiguous(op) || !ggml_is_contiguous(src0)) {
+        return false;
+    }
+    const size_t src_bytes = ggml_nbytes(src0);
+    return src_bytes != 0 && ggml_nbytes(op) == src_bytes;
 }
 
 static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
