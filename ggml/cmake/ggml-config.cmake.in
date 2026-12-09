@@ -117,6 +117,7 @@ if(NOT TARGET ggml::ggml)
     find_library(GGML_LIBRARY ggml
         REQUIRED
         HINTS ${GGML_LIB_DIR}
+        NO_DEFAULT_PATH
         NO_CMAKE_FIND_ROOT_PATH)
 
     add_library(ggml::ggml UNKNOWN IMPORTED)
@@ -129,6 +130,7 @@ if(NOT TARGET ggml::ggml)
     find_library(GGML_BASE_LIBRARY ggml-base
         REQUIRED
         HINTS ${GGML_LIB_DIR}
+        NO_DEFAULT_PATH
         NO_CMAKE_FIND_ROOT_PATH)
 
     add_library(ggml::ggml-base UNKNOWN IMPORTED)
@@ -148,6 +150,7 @@ if(NOT TARGET ggml::ggml)
             find_library(${_ggml_backend_pfx}_LIBRARY ${_ggml_backend}
                 REQUIRED
                 HINTS ${GGML_LIB_DIR}
+                NO_DEFAULT_PATH
                 NO_CMAKE_FIND_ROOT_PATH)
 
             message(STATUS "Found ${${_ggml_backend_pfx}_LIBRARY}")

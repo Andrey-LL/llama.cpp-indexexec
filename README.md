@@ -20,14 +20,17 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON \
   -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
 cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+LD_LIBRARY_PATH="$INDEXEXEC_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ctest --test-dir build --output-on-failure
 ```
+
+When `LLAMA_BUILD_TESTS` is enabled, the converter test requires Python 3 and NumPy; it uses the repository's `gguf-py` package.
 
 Do not link against a stock GGML build. Only the matching IndexExec package is intended for native ternary execution. The vendored source tree is not the recommended release build route. Check the installed library paths if the loader finds another GGML library.
 
 ## Convert a model
 
-Conversion is offline. Keep the original file. With the strict converter patch included:
+Conversion is offline. Keep the original file. Strict mode requires every recognized convertible-family non-embedding matrix to convert:
 
 ```sh
 ./build/bin/llama-idxexec-convert --strict-native input.gguf output.gguf

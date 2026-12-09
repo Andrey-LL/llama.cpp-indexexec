@@ -19,15 +19,15 @@ try:
     from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType as Q
     from gguf.quants import quantize
 except ImportError as exc:
-    print(f"SKIP converter fixture: Python GGUF dependencies unavailable: {exc}")
-    raise SystemExit(77)
+    print(f"FAIL converter fixture: Python GGUF dependencies unavailable: {exc}", file=sys.stderr)
+    raise SystemExit(1)
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def write_fixture(path: Path, *, i2s_scale: float = 0.5) -> None:
+def write_fixture(path: Path, *, i2s_scale: float = 0.5, invalid_scale_type: str | None = None) -> None:
     writer = GGUFWriter(path, "llama")
     writer.add_block_count(1)
 
@@ -37,11 +37,15 @@ def write_fixture(path: Path, *, i2s_scale: float = 0.5) -> None:
         np.linspace(-1.0, 1.0, 2 * 33 * 512, dtype=np.float32).reshape(2, 33, 512),
         Q.TQ2_0,
     )
+    if invalid_scale_type == "TQ2_0":
+        tq2.view(np.uint8).reshape(-1)[64:66] = np.frombuffer(struct.pack("<H", 0x7E00), dtype=np.uint8)
     writer.add_tensor("blk.0.ffn_up.weight", tq2, raw_dtype=Q.TQ2_0)
     tq1 = quantize(
         np.linspace(-1.0, 1.0, 512, dtype=np.float32).reshape(1, 512),
         Q.TQ1_0,
     )
+    if invalid_scale_type == "TQ1_0":
+        tq1.view(np.uint8).reshape(-1)[52:54] = np.frombuffer(struct.pack("<H", 0xFC00), dtype=np.uint8)
     writer.add_tensor("blk.0.ffn_down.weight", tq1, raw_dtype=Q.TQ1_0)
 
     # Selector zero maps to one valid structural state; d=0.5 is FP16 exact.
@@ -52,12 +56,16 @@ def write_fixture(path: Path, *, i2s_scale: float = 0.5) -> None:
         stq_bytes[group // 2] |= np.uint8((state & 15) << (4 * (group & 1)))
         stq_bytes[32 + group // 8] |= np.uint8(((state >> 4) & 1) << (group & 7))
     stq_bytes[40:42] = np.frombuffer(np.float16(0.5).tobytes(), dtype=np.uint8)
+    if invalid_scale_type == "STQ1_0":
+        stq_bytes[40:42] = np.frombuffer(struct.pack("<H", 0x7C00), dtype=np.uint8)
     writer.add_tensor("blk.0.attn_v.weight", stq1, raw_shape=(1, 256), raw_dtype=Q.STQ1_0)
 
     i2s = np.zeros(256 // 4 + 32, dtype=np.int8)
     i2s[256 // 4 : 256 // 4 + 4] = np.frombuffer(
         np.float32(i2s_scale).tobytes(), dtype=np.int8
     )
+    if invalid_scale_type == "I2_S":
+        i2s[256 // 4 : 256 // 4 + 4] = np.frombuffer(struct.pack("<I", 0x7FC00001), dtype=np.int8)
     writer.add_tensor(
         "blk.0.ffn_gate.weight", i2s, raw_shape=(1, 256), raw_dtype=Q.I2_S
     )
@@ -73,6 +81,8 @@ def write_fixture(path: Path, *, i2s_scale: float = 0.5) -> None:
     pair_bytes = pair_v6.view(np.uint8)
     for lane in range(32):
         struct.pack_into("<e", pair_bytes, 32 * (256 // 4) + lane * 2, 0.5)
+    if invalid_scale_type == "Pair-v6":
+        struct.pack_into("<H", pair_bytes, 32 * (256 // 4), 0xFC00)
     writer.add_tensor(
         "blk.0.attn_k.weight", pair_v6,
         raw_shape=(32, 256), raw_dtype=Q.IDXEXEC_RESERVED_152,
@@ -141,6 +151,13 @@ def check_group_formats(converter: Path, root: Path) -> None:
             src=root/(qt.name+'-nonternary.gguf');dst=root/(qt.name+'-rejected.gguf');write(src,bad)
             ret=subprocess.run([str(converter),'--strict-native',str(src),str(dst)])
             assert ret.returncode!=0 and not dst.exists()
+        invalid=original.copy()
+        scale_offset = 26 if qt == Q.PTQ1_0 else 0
+        invalid[0,0,0,scale_offset:scale_offset+2]=np.frombuffer(struct.pack('<H',0x7e00),dtype=np.uint8)
+        invalid_src=root/(qt.name+'-nonfinite-scale.gguf');invalid_dst=root/(qt.name+'-rejected-scale.gguf')
+        write(invalid_src,invalid)
+        ret=subprocess.run([str(converter),'--strict-native',str(invalid_src),str(invalid_dst)])
+        assert ret.returncode!=0 and not invalid_dst.exists(),(qt.name,'nonfinite scale accepted')
         print('PASS exact scale groups',qt.name)
 
 
@@ -172,6 +189,36 @@ def main() -> int:
             check=True,
         )
         assert sha256(source) == source_hash, "converter modified the source GGUF"
+
+        protected = root / "protected.gguf"
+        protected.write_bytes(b"keep-existing-output")
+        refused = subprocess.run([str(converter), "--strict-native", str(source), str(protected),
+                                  "--tq2-code-map", "n0p0"])
+        assert refused.returncode != 0 and protected.read_bytes() == b"keep-existing-output"
+
+        for bad_type in ("TQ1_0", "TQ2_0", "STQ1_0", "I2_S", "Pair-v6"):
+            bad_source = root / f"nonfinite-{bad_type}.gguf"
+            bad_output = root / f"rejected-{bad_type}.gguf"
+            write_fixture(bad_source, invalid_scale_type=bad_type)
+            rejected = subprocess.run([str(converter), "--strict-native", str(bad_source),
+                                       str(bad_output), "--tq2-code-map", "n0p0"])
+            assert rejected.returncode != 0 and not bad_output.exists(), bad_type
+
+        race_output = root / "race.gguf"
+        race_command = [str(converter), "--strict-native", str(source), str(race_output),
+                        "--tq2-code-map", "n0p0"]
+        first = subprocess.Popen(race_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        second = subprocess.Popen(race_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        first_stdout, first_stderr = first.communicate()
+        second_stdout, second_stderr = second.communicate()
+        assert sum(code == 0 for code in (first.returncode, second.returncode)) == 1, (
+            first.returncode, first_stdout, first_stderr,
+            second.returncode, second_stdout, second_stderr)
+        GGUFReader(race_output)
+        race_verify = subprocess.run([str(converter), "--verify", "--strict-native",
+                                     str(source), str(race_output), "--tq2-code-map", "n0p0"])
+        assert race_verify.returncode == 0
+        assert not list(root.glob(".race.gguf.idxexec-tmp-*"))
 
         source_tensors = {tensor.name: tensor for tensor in GGUFReader(source).tensors}
         converted = {tensor.name: tensor for tensor in GGUFReader(output).tensors}
@@ -295,7 +342,7 @@ def main() -> int:
         assert sha256(inexact_source)==source_hash
         check_group_formats(converter,root)
 
-    print("PASS converter: TQ1_0, TQ2_0, STQ1_0, legacy Pair-v6, exact/inexact I2_S scale handling, I2_V4, partial tile, metadata copy, and verify")
+    print("PASS converter: source decoding, finite-scale rejection, atomic no-clobber publication, concurrent conversion, and exact verification")
     return 0
 
 

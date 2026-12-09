@@ -23,16 +23,12 @@ else()
     target_link_libraries(llama-idxexec-convert PRIVATE ${LLAMA_IDXEXEC_GGML_BASE_TARGET})
     target_compile_features(llama-idxexec-convert PRIVATE cxx_std_17)
     if (LLAMA_BUILD_TESTS)
-        find_package(Python3 COMPONENTS Interpreter QUIET)
-        if (Python3_Interpreter_FOUND)
-            add_test(NAME test-idxexec-convert
-                COMMAND ${Python3_EXECUTABLE}
-                    ${CMAKE_SOURCE_DIR}/tests/test-idxexec-convert.py
-                    $<TARGET_FILE:llama-idxexec-convert>)
-            set_tests_properties(test-idxexec-convert PROPERTIES
-                LABELS converter
-                SKIP_RETURN_CODE 77)
-        endif()
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        add_test(NAME test-idxexec-convert
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tests/test-idxexec-convert.py
+                $<TARGET_FILE:llama-idxexec-convert>)
+        set_tests_properties(test-idxexec-convert PROPERTIES LABELS converter)
     endif()
     if (LLAMA_TOOLS_INSTALL)
         install(TARGETS llama-idxexec-convert RUNTIME)

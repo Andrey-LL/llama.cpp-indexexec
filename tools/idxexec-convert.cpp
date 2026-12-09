@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -39,6 +41,60 @@ struct gguf_deleter {
     void operator()(gguf_context * ctx) const { gguf_free(ctx); }
 };
 
+struct temporary_directory_cleanup {
+    std::filesystem::path directory;
+    std::filesystem::path file;
+
+    ~temporary_directory_cleanup() {
+        std::error_code ec;
+        if (!file.empty()) std::filesystem::remove(file, ec);
+        ec.clear();
+        if (!directory.empty()) std::filesystem::remove(directory, ec);
+    }
+};
+
+bool create_temporary_directory(const std::filesystem::path & output_path,
+        temporary_directory_cleanup * cleanup) {
+    if (!cleanup) return false;
+    std::filesystem::path parent = output_path.parent_path();
+    if (parent.empty()) parent = ".";
+
+    static std::atomic<uint64_t> sequence{0};
+    uint64_t random_bits = 0;
+    try {
+        std::random_device random;
+        random_bits = (uint64_t(random()) << 32) ^ uint64_t(random());
+    } catch (...) {
+        // The atomic directory creation below still guarantees uniqueness.
+    }
+    const uint64_t timestamp = uint64_t(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string output_name = output_path.filename().string();
+
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        const uint64_t nonce = random_bits ^ timestamp ^ sequence.fetch_add(1);
+        const auto candidate = parent / ("." + output_name + ".idxexec-tmp-" +
+                std::to_string(nonce) + "-" + std::to_string(attempt));
+        std::error_code ec;
+        if (!std::filesystem::create_directory(candidate, ec)) {
+            if (!ec || ec == std::errc::file_exists) continue;
+            return false;
+        }
+#ifndef _WIN32
+        std::filesystem::permissions(candidate, std::filesystem::perms::owner_all,
+                std::filesystem::perm_options::replace, ec);
+        if (ec) {
+            std::filesystem::remove(candidate, ec);
+            return false;
+        }
+#endif
+        cleanup->directory = candidate;
+        cleanup->file = candidate / "converted.gguf";
+        return true;
+    }
+    return false;
+}
+
 bool mul_u64(uint64_t a, uint64_t b, uint64_t * result) {
     if (!result || (b != 0 && a > UINT64_MAX / b)) return false;
     *result = a * b;
@@ -50,6 +106,10 @@ constexpr uint64_t kTileOutputs = 32;
 
 uint16_t read_u16(const uint8_t * p) {
     return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+}
+
+bool finite_fp16_scale(uint16_t bits) {
+    return (bits & 0x7c00u) != 0x7c00u;
 }
 
 bool float_to_half_exact(float value, uint16_t * result) {
@@ -174,21 +234,21 @@ bool read_source_scale_bits(const TensorSpec & spec, const uint8_t * source,
     const uint8_t * row = source + (expert * size_t(spec.n) + output) * row_bytes;
     switch (spec.source_type) {
         case GGML_TYPE_PTQ1_0:
-            *bits=read_u16(row+group*28+26);return (*bits&0x7c00u)!=0x7c00u;
+            *bits=read_u16(row+group*28+26);return finite_fp16_scale(*bits);
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
-            *bits=read_u16(row+group*(2+spec.scale_group/4));return (*bits&0x7c00u)!=0x7c00u;
+            *bits=read_u16(row+group*(2+spec.scale_group/4));return finite_fp16_scale(*bits);
         case GGML_TYPE_TQ1_0:
-            *bits = read_u16(row + group * 54 + 52); return true;
+            *bits = read_u16(row + group * 54 + 52); return finite_fp16_scale(*bits);
         case GGML_TYPE_TQ2_0:
-            *bits = read_u16(row + group * 66 + 64); return true;
+            *bits = read_u16(row + group * 66 + 64); return finite_fp16_scale(*bits);
         case GGML_TYPE_STQ1_0:
-            *bits = read_u16(row + group * 42 + 40); return true;
+            *bits = read_u16(row + group * 42 + 40); return finite_fp16_scale(*bits);
         case GGML_TYPE_I2_S: {
             float scale = 0.0f;
             std::memcpy(&scale, source + size_t(spec.source_bytes) - 32, sizeof(scale));
             if (!std::isfinite(scale) || scale < 0.0f) return false;
-            return float_to_half_exact(scale, bits);
+            return float_to_half_exact(scale, bits) && finite_fp16_scale(*bits);
         }
         case GGML_TYPE_I2_V_4:
             *bits = 0x3c00; return true;
@@ -199,7 +259,7 @@ bool read_source_scale_bits(const TensorSpec & spec, const uint8_t * source,
                     (output / 32) * size_t(spec.k / 256) * 64 + group * 64 + (output % 32) * 2;
             if (offset + 2 > spec.source_bytes) return false;
             *bits = read_u16(source + offset);
-            return true;
+            return finite_fp16_scale(*bits);
         }
         default:
             return false;
@@ -348,6 +408,40 @@ bool files_equal(const std::filesystem::path & lhs, const std::filesystem::path 
     return true;
 }
 
+bool finite_scale_blocks(std::ifstream & input, const TensorSpec & spec,
+        size_t block_bytes, size_t scale_offset) {
+    if (block_bytes < scale_offset + 2 || spec.source_bytes % block_bytes != 0 ||
+        spec.source_offset > UINT64_MAX - spec.source_bytes) return false;
+    std::array<uint8_t, 66 * 2048> buffer{};
+    const size_t chunk = (buffer.size() / block_bytes) * block_bytes;
+    for (uint64_t offset = 0; offset < spec.source_bytes;) {
+        const size_t bytes = size_t(std::min<uint64_t>(chunk, spec.source_bytes - offset));
+        if (!seek_read(input, spec.source_offset + offset, buffer.data(), bytes)) return false;
+        for (size_t block = 0; block < bytes; block += block_bytes) {
+            if (!finite_fp16_scale(read_u16(buffer.data() + block + scale_offset))) return false;
+        }
+        offset += bytes;
+    }
+    return true;
+}
+
+bool finite_pair_v6_scales(std::ifstream & input, const TensorSpec & spec) {
+    if (spec.source_codes_bytes > spec.source_bytes ||
+        ((spec.source_bytes - spec.source_codes_bytes) & 1u) != 0 ||
+        spec.source_offset > UINT64_MAX - spec.source_bytes) return false;
+    std::array<uint8_t, 8192> buffer{};
+    uint64_t relative = spec.source_codes_bytes;
+    while (relative < spec.source_bytes) {
+        const size_t bytes = size_t(std::min<uint64_t>(buffer.size(), spec.source_bytes - relative)) & ~size_t(1);
+        if (bytes == 0 || !seek_read(input, spec.source_offset + relative, buffer.data(), bytes)) return false;
+        for (size_t offset = 0; offset < bytes; offset += 2) {
+            if (!finite_fp16_scale(read_u16(buffer.data() + offset))) return false;
+        }
+        relative += bytes;
+    }
+    return true;
+}
+
 bool append_source_tensor(std::ifstream & input, std::fstream & output,
         const TensorSpec & spec) {
     if (spec.source_bytes > uint64_t(std::numeric_limits<std::streamsize>::max())) return false;
@@ -457,6 +551,24 @@ bool new_source_exact(std::ifstream & input, const TensorSpec & spec) {
         return spec.source_bytes>=32 && spec.source_offset<=UINT64_MAX-spec.source_bytes &&
             seek_read(input,spec.source_offset+spec.source_bytes-32,&bits,4) && (bits&0x7f800000u)!=0x7f800000u;
     }
+    if (spec.source_type == GGML_TYPE_IDXEXEC_RESERVED_152) {
+        if (!finite_pair_v6_scales(input, spec)) return false;
+    } else {
+        size_t block_bytes = 0;
+        size_t scale_offset = 0;
+        switch (spec.source_type) {
+            case GGML_TYPE_TQ1_0: block_bytes = 54; scale_offset = 52; break;
+            case GGML_TYPE_TQ2_0: block_bytes = 66; scale_offset = 64; break;
+            case GGML_TYPE_STQ1_0: block_bytes = 42; scale_offset = 40; break;
+            case GGML_TYPE_Q2_0: block_bytes = 18; scale_offset = 0; break;
+            case GGML_TYPE_PQ2_0: block_bytes = 34; scale_offset = 0; break;
+            case GGML_TYPE_PTQ1_0: block_bytes = 28; scale_offset = 26; break;
+            default: break;
+        }
+        if (block_bytes != 0 && !finite_scale_blocks(input, spec, block_bytes, scale_offset)) {
+            return false;
+        }
+    }
     const bool ptq1=spec.source_type==GGML_TYPE_PTQ1_0;
     if(spec.source_type!=GGML_TYPE_Q2_0 && spec.source_type!=GGML_TYPE_PQ2_0 && !ptq1)return true;
     if(spec.source_offset>UINT64_MAX-spec.source_bytes)return false;
@@ -535,21 +647,22 @@ int main(int argc, char ** argv) {
 
     const std::filesystem::path input_path = argv[1 + arg_offset];
     const std::filesystem::path output_path = argv[2 + arg_offset];
-    std::filesystem::path temporary_path = output_path;
-    if (verify_only) {
-        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-        temporary_path += ".idxexec-verify-" + std::to_string(nonce) + ".gguf";
-    }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(input_path, ec) || ec ||
         std::filesystem::absolute(input_path, ec).lexically_normal() ==
                 std::filesystem::absolute(output_path, ec).lexically_normal() || ec ||
         (verify_only ? !std::filesystem::is_regular_file(output_path, ec)
-                     : std::filesystem::exists(output_path, ec)) || ec ||
-        std::filesystem::exists(temporary_path, ec) || ec) {
+                     : std::filesystem::exists(output_path, ec)) || ec) {
         std::fprintf(stderr, "input/output paths must differ; output must be absent for conversion and present for verification\n");
         return 2;
     }
+
+    temporary_directory_cleanup temporary_cleanup;
+    if (!create_temporary_directory(output_path, &temporary_cleanup)) {
+        std::fprintf(stderr, "could not create a private temporary directory beside the output\n");
+        return 1;
+    }
+    const std::filesystem::path temporary_path = temporary_cleanup.file;
 
     struct gguf_init_params params{};
     params.no_alloc = true;
@@ -720,9 +833,22 @@ int main(int argc, char ** argv) {
     }
     output.close();
     input.close();
+    if (output.fail()) {
+        std::fprintf(stderr, "failed to close the converted GGUF file\n");
+        return 1;
+    }
+    if (padding > UINT64_MAX - cursor) {
+        std::fprintf(stderr, "completed GGUF size exceeds the file format limits\n");
+        return 1;
+    }
+    const uint64_t expected_file_size = cursor + padding;
+    const uintmax_t actual_file_size = std::filesystem::file_size(temporary_path, ec);
+    if (ec || actual_file_size != expected_file_size) {
+        std::fprintf(stderr, "temporary GGUF size does not match the completed tensor layout\n");
+        return 1;
+    }
     if (verify_only) {
         const bool same = files_equal(temporary_path, output_path);
-        std::filesystem::remove(temporary_path, ec);
         if (!same) {
             std::fprintf(stderr, "verification failed: output differs from deterministic conversion\n");
             return 1;
@@ -730,6 +856,12 @@ int main(int argc, char ** argv) {
         std::printf("verified standalone GGUF: %zu tensors converted; output matches exact conversion\n",
                 converted_count);
     } else {
+        std::filesystem::create_hard_link(temporary_path, output_path, ec);
+        if (ec) {
+            std::fprintf(stderr, "could not publish completed output without replacing an existing file: %s\n",
+                    ec.message().c_str());
+            return 1;
+        }
         std::printf("wrote standalone GGUF: %zu tensors converted; source file remains unchanged\n",
                 converted_count);
     }

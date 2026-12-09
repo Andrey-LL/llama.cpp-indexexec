@@ -2,7 +2,7 @@
 
 `llama-idxexec-convert` creates a new single-file GGUF. It converts supported ternary matrix tensors to the native IndexExec tiled representation and copies other tensors and model metadata. The input file is not modified.
 
-For ordinary conversion, the output path must not exist. For `--verify`, the converted output must already exist; the tool rebuilds a temporary file and compares it byte-for-byte with that output.
+For ordinary conversion, the output path must not exist. The converter builds the complete GGUF in a private temporary directory beside the destination, checks the completed file, then publishes it atomically without replacing an existing path. If another process creates the destination first, the conversion fails and preserves that file. The destination filesystem must support hard links. For `--verify`, the converted output must already exist; the tool rebuilds a temporary file and compares it byte-for-byte with that output.
 
 ```sh
 llama-idxexec-convert INPUT.gguf OUTPUT.gguf
@@ -36,6 +36,10 @@ llama-idxexec-convert --verify --strict-native INPUT.gguf OUTPUT.gguf --tq2-code
 ```
 
 The converter does not infer a TQ2_0 map from a histogram or GGUF type ID. Use the model's declared code contract.
+
+## Memory and temporary storage
+
+The converter is not streaming per tensor yet. While converting one matrix it holds that source tensor and the encoded code and scale planes in memory; peak memory can approach their combined size, plus GGUF metadata and buffers. Copying an unchanged tensor also uses a tensor-sized buffer. Large MoE models therefore need substantial RAM, as well as enough free space in the destination directory's filesystem for the temporary output. The temporary file is removed after success or a reported conversion error.
 
 ## Physical output size
 

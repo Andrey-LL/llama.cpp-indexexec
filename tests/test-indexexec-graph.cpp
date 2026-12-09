@@ -117,6 +117,66 @@ static void run_scaled(ggml_backend_t be,int g,int K,bool routed,bool prequant,S
     set_ref(be,false);ggml_backend_buffer_free(buffer);ggml_free(ctx);std::printf("PASS scaled g=%d K=%d routed=%d prequant=%d\n",g,K,int(routed),int(prequant));
 }
 
+static void run_native_storage_contracts(ggml_backend_t be) {
+    struct StorageCase { ggml_type type; size_t bytes; };
+    constexpr StorageCase cases[] = {
+        {GGML_TYPE_IDXEXEC_STRUCT32, 4224},
+        {GGML_TYPE_IDXEXEC_MASK32, 4224},
+        {GGML_TYPE_IDXEXEC_MASK32_S64, 4608},
+        {GGML_TYPE_IDXEXEC_MASK32_S128, 4352},
+        {GGML_TYPE_IDXEXEC_MASK32_F32T, 4100},
+        {GGML_TYPE_IDXEXEC_MASK32_S32, 5120},
+        {GGML_TYPE_IDXEXEC_MASK32_S16, 6144},
+    };
+
+    for (const StorageCase & test : cases) {
+        {
+            ggml_init_params ip{}; ip.mem_size = 1 << 20; ip.no_alloc = true;
+            auto *ctx = ggml_init(ip); CHECK(ctx);
+            auto *weights = ggml_new_tensor_2d(ctx, test.type, 256, 33);
+            auto *as_f32 = ggml_cast(ctx, weights, GGML_TYPE_F32);
+            auto *source_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 33);
+            auto *copy_to_native = ggml_cpy(ctx, source_f32, weights);
+            auto *outprod_rhs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 33);
+            auto *outprod = ggml_out_prod(ctx, weights, outprod_rhs);
+            auto *indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            auto *get_rows = ggml_get_rows(ctx, weights, indices);
+            auto *reshaped = ggml_reshape_2d(ctx, weights, 128, 66);
+            auto *copy = ggml_dup(ctx, weights);
+
+            CHECK(ggml_nbytes(weights) == test.bytes);
+            CHECK(!ggml_backend_supports_op(be, as_f32));
+            CHECK(!ggml_backend_supports_op(be, copy_to_native));
+            CHECK(!ggml_backend_supports_op(be, outprod));
+            CHECK(!ggml_backend_supports_op(be, get_rows));
+            CHECK(!ggml_backend_supports_op(be, reshaped));
+            CHECK(ggml_backend_supports_op(be, copy));
+            ggml_free(ctx);
+        }
+
+        ggml_init_params ip{}; ip.mem_size = 1 << 20; ip.no_alloc = true;
+        auto *ctx = ggml_init(ip); CHECK(ctx);
+        auto *source = ggml_new_tensor_2d(ctx, test.type, 256, 33);
+        auto *copy = ggml_dup(ctx, source);
+        auto *graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, copy);
+        auto *buffer = ggml_backend_alloc_ctx_tensors(ctx, be); CHECK(buffer);
+
+        std::vector<uint8_t> expected(test.bytes), actual(test.bytes);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = uint8_t(i * 131u + uint32_t(test.type) * 17u);
+        }
+        ggml_backend_tensor_set(source, expected.data(), 0, expected.size());
+        CHECK(ggml_backend_graph_compute(be, graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(copy, actual.data(), 0, actual.size());
+        CHECK(actual == expected);
+
+        ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        std::printf("PASS native physical copy type=%s bytes=%zu\n", ggml_type_name(test.type), test.bytes);
+    }
+}
+
 int main(int argc,char **argv){
     const char*name=argc==2?argv[1]:"CPU";CHECK(argc<=2);
     ggml_backend_load_all();
@@ -128,6 +188,7 @@ int main(int argc,char **argv){
     auto phase=reinterpret_cast<SetPhase>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_cpu_set_execution_phase"));
     if(cpu)CHECK(threads&&ref&&phase);
     for(int nt:{1,4}){if(!cpu&&nt==4)break;if(cpu)threads(be,nt);
+      if(cpu&&nt==4)run_native_storage_contracts(be);
       if(cpu){phase(be,0);for(int g:{0,16,32,64,128})for(bool routed:{false,true}){
         run_scaled(be,g,g==64?192:384,routed,false,ref);
         run_scaled(be,g,512,routed,true,ref);

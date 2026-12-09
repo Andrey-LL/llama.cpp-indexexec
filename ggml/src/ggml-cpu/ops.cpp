@@ -329,6 +329,21 @@ static void ggml_compute_forward_dup_to_q(
 }
 
 // A simplified version of ggml_compute_forward_dup that doesn't do float upcasting, and just plain old memcpy.
+static bool ggml_compute_is_indexexec_native_type(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IDXEXEC_STRUCT32:
+        case GGML_TYPE_IDXEXEC_MASK32:
+        case GGML_TYPE_IDXEXEC_MASK32_S64:
+        case GGML_TYPE_IDXEXEC_MASK32_S128:
+        case GGML_TYPE_IDXEXEC_MASK32_F32T:
+        case GGML_TYPE_IDXEXEC_MASK32_S32:
+        case GGML_TYPE_IDXEXEC_MASK32_S16:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void ggml_compute_forward_dup_bytes(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -338,6 +353,25 @@ static void ggml_compute_forward_dup_bytes(
     GGML_ASSERT(src0->type == dst->type);
 
     GGML_TENSOR_UNARY_OP_LOCALS;
+
+    if (ggml_compute_is_indexexec_native_type(src0->type)) {
+        GGML_ASSERT(ggml_are_same_shape(src0, dst));
+        GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst));
+        const size_t src_bytes = ggml_nbytes(src0);
+        const size_t dst_bytes = ggml_nbytes(dst);
+        GGML_ASSERT(src_bytes == dst_bytes);
+
+        const size_t ith = (size_t) params->ith;
+        const size_t nth = (size_t) params->nth;
+        const size_t base = src_bytes / nth;
+        const size_t extra = src_bytes % nth;
+        const size_t offset = ith * base + MIN(ith, extra);
+        const size_t count = base + (ith < extra);
+        if (count != 0) {
+            memcpy((char *) dst->data + offset, (const char *) src0->data + offset, count);
+        }
+        return;
+    }
 
     if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
         ggml_compute_forward_dup_same_cont(params, dst);

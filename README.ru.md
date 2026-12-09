@@ -19,14 +19,17 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON \
   -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
 cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+LD_LIBRARY_PATH="$INDEXEXEC_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ctest --test-dir build --output-on-failure
 ```
+
+При `LLAMA_BUILD_TESTS=ON` тест конвертера требует Python 3 и NumPy; пакет `gguf-py` берётся из этого репозитория.
 
 Не подключайте штатный GGML вместо IndexExec и не смешивайте их заголовки и библиотеки. Релизный вариант сборки использует внешнюю установленную библиотеку, а не дублированное дерево `ggml/`.
 
 ## Конвертация
 
-Офлайн-конвертер сохраняет исходную модель. При включённом патче строгого режима:
+Офлайн-конвертер сохраняет исходную модель. Строгий режим требует перекодировать все распознанные матрицы поддерживаемых семейств, кроме оставленных в исходном типе тензоров row-lookup:
 
 ```sh
 ./build/bin/llama-idxexec-convert --strict-native input.gguf output.gguf

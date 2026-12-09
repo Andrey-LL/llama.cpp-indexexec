@@ -442,36 +442,84 @@ static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_b
     GGML_UNUSED(max_tensor_size);
 }
 
+static bool ggml_backend_cpu_is_indexexec_native_type(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IDXEXEC_STRUCT32:
+        case GGML_TYPE_IDXEXEC_MASK32:
+        case GGML_TYPE_IDXEXEC_MASK32_S64:
+        case GGML_TYPE_IDXEXEC_MASK32_S128:
+        case GGML_TYPE_IDXEXEC_MASK32_F32T:
+        case GGML_TYPE_IDXEXEC_MASK32_S32:
+        case GGML_TYPE_IDXEXEC_MASK32_S16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_backend_cpu_op_has_indexexec_native_type(const struct ggml_tensor * op) {
+    if (ggml_backend_cpu_is_indexexec_native_type(op->type)) {
+        return true;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] && ggml_backend_cpu_is_indexexec_native_type(op->src[i]->type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ggml_backend_cpu_indexexec_copy_is_supported(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src0 = op->src[0];
+    return src0 && ggml_backend_cpu_is_indexexec_native_type(src0->type) &&
+        op->type == src0->type && ggml_are_same_shape(op, src0) &&
+        ggml_is_contiguous(op) && ggml_is_contiguous(src0) &&
+        ggml_nbytes(op) == ggml_nbytes(src0);
+}
+
 static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
 
-    if (op->op == GGML_OP_NONE || op->op == GGML_OP_RESHAPE || op->op == GGML_OP_VIEW || op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE) {
+    if (op->op == GGML_OP_NONE) {
+        return true;
+    }
+
+    if (ggml_backend_cpu_op_has_indexexec_native_type(op)) {
+        if (op->op == GGML_OP_DUP || op->op == GGML_OP_CPY || op->op == GGML_OP_CONT) {
+            return ggml_backend_cpu_indexexec_copy_is_supported(op);
+        }
+
+        if ((op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) ||
+            !src0 || !ggml_backend_cpu_is_indexexec_native_type(src0->type) ||
+            ggml_backend_cpu_is_indexexec_native_type(op->type)) {
+            return false;
+        }
+        for (int i = 1; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] && ggml_backend_cpu_is_indexexec_native_type(op->src[i]->type)) {
+                return false;
+            }
+        }
+#if defined(GGML_INDEXEXEC_NATIVE)
+        if (!ggml_indexexec_native_enabled()) {
+            return false;
+        }
+        // The CPU_REPACK buffer has no trait for the output-tiled native types.
+        if (src0->buffer && src0->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
+            return false;
+        }
+        return ggml_indexexec_native_supports(op);
+#else
+        return false;
+#endif
+    }
+
+    if (op->op == GGML_OP_RESHAPE || op->op == GGML_OP_VIEW ||
+        op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE) {
         return true;
     }
 
 #if defined(GGML_INDEXEXEC_NATIVE)
-    if (ggml_indexexec_native_enabled() && ggml_indexexec_native_type(src0)) {
-        if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
-            // Tiled IndexExec weights are consumed in their persisted layout.
-            // The CPU_REPACK buffer assumes every accepted type has a repack
-            // trait; advertising native support here would select that buffer
-            // for Mask32/Struct32 and its set_tensor callback would dereference
-            // a null tensor trait. Keep native weights in an ordinary CPU buffer.
-            if (src0->buffer &&
-                src0->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
-                return false;
-            }
-#if defined(GGML_INDEXEXEC_NATIVE_ONLY)
-            return ggml_indexexec_native_supports(op);
-#else
-            if (ggml_indexexec_native_supports(op)) return true;
-#endif
-        } else if (op->op == GGML_OP_GET_ROWS) {
-            // Tiled matrices are not ordinary independent GGML rows.
-            return false;
-        }
-    }
 #if defined(GGML_INDEXEXEC_NATIVE_ONLY)
     if (src0 && (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) &&
         (src0->type == GGML_TYPE_STQ1_0 || src0->type == GGML_TYPE_I2_S ||
