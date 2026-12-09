@@ -130,6 +130,31 @@ static void run_native_storage_contracts(ggml_backend_t be) {
     };
 
     for (const StorageCase & test : cases) {
+        size_t padded_bytes = 0;
+        auto measure_context_allocation = [&](bool no_alloc) {
+            ggml_init_params ip{};
+            ip.mem_size = 1 << 20;
+            ip.no_alloc = no_alloc;
+            auto *ctx = ggml_init(ip); CHECK(ctx);
+            const size_t before = ggml_used_mem(ctx);
+            auto *tensor = ggml_new_tensor_2d(ctx, test.type, 256, 33);
+            CHECK(tensor);
+            CHECK(ggml_nbytes(tensor) == test.bytes);
+            padded_bytes = ggml_nbytes_pad(tensor);
+            const size_t used = ggml_used_mem(ctx) - before;
+            if (!no_alloc) {
+                CHECK(tensor->data);
+                std::memset(tensor->data, 0xa5, test.bytes);
+            }
+            ggml_free(ctx);
+            return used;
+        };
+        const size_t metadata_only = measure_context_allocation(true);
+        const size_t with_payload = measure_context_allocation(false);
+        CHECK(with_payload >= metadata_only);
+        CHECK(with_payload - metadata_only == padded_bytes);
+        std::printf("PASS native context allocation type=%s bytes=%zu\n", ggml_type_name(test.type), test.bytes);
+
         {
             ggml_init_params ip{}; ip.mem_size = 1 << 20; ip.no_alloc = true;
             auto *ctx = ggml_init(ip); CHECK(ctx);
@@ -141,7 +166,11 @@ static void run_native_storage_contracts(ggml_backend_t be) {
             auto *outprod = ggml_out_prod(ctx, weights, outprod_rhs);
             auto *indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
             auto *get_rows = ggml_get_rows(ctx, weights, indices);
-            auto *reshaped = ggml_reshape_2d(ctx, weights, 128, 66);
+            auto *reshaped = ggml_reshape_2d(ctx, weights, 768, 11);
+            auto *native_source = ggml_new_tensor_2d(ctx, test.type, 256, 33);
+            auto *native_target = ggml_new_tensor_2d(ctx, test.type, 256, 33);
+            auto *copy_native = ggml_cpy(ctx, native_source, native_target);
+            auto *contiguous = ggml_cont(ctx, native_source);
             auto *copy = ggml_dup(ctx, weights);
 
             CHECK(ggml_nbytes(weights) == test.bytes);
@@ -150,6 +179,8 @@ static void run_native_storage_contracts(ggml_backend_t be) {
             CHECK(!ggml_backend_supports_op(be, outprod));
             CHECK(!ggml_backend_supports_op(be, get_rows));
             CHECK(!ggml_backend_supports_op(be, reshaped));
+            CHECK(ggml_backend_supports_op(be, copy_native));
+            CHECK(ggml_backend_supports_op(be, contiguous));
             CHECK(ggml_backend_supports_op(be, copy));
             ggml_free(ctx);
         }
@@ -158,11 +189,18 @@ static void run_native_storage_contracts(ggml_backend_t be) {
         auto *ctx = ggml_init(ip); CHECK(ctx);
         auto *source = ggml_new_tensor_2d(ctx, test.type, 256, 33);
         auto *copy = ggml_dup(ctx, source);
+        auto *copy_target = ggml_new_tensor_2d(ctx, test.type, 256, 33);
+        auto *copy_native = ggml_cpy(ctx, source, copy_target);
+        auto *contiguous = ggml_cont(ctx, source);
         auto *graph = ggml_new_graph(ctx);
         ggml_build_forward_expand(graph, copy);
+        ggml_build_forward_expand(graph, copy_native);
+        ggml_build_forward_expand(graph, contiguous);
+        CHECK(ggml_backend_supports_op(be, copy_native));
+        CHECK(ggml_backend_supports_op(be, contiguous));
         auto *buffer = ggml_backend_alloc_ctx_tensors(ctx, be); CHECK(buffer);
 
-        std::vector<uint8_t> expected(test.bytes), actual(test.bytes);
+        std::vector<uint8_t> expected(test.bytes), actual(test.bytes), actual_cpy(test.bytes), actual_cont(test.bytes);
         for (size_t i = 0; i < expected.size(); ++i) {
             expected[i] = uint8_t(i * 131u + uint32_t(test.type) * 17u);
         }
@@ -170,6 +208,10 @@ static void run_native_storage_contracts(ggml_backend_t be) {
         CHECK(ggml_backend_graph_compute(be, graph) == GGML_STATUS_SUCCESS);
         ggml_backend_tensor_get(copy, actual.data(), 0, actual.size());
         CHECK(actual == expected);
+        ggml_backend_tensor_get(copy_native, actual_cpy.data(), 0, actual_cpy.size());
+        CHECK(actual_cpy == expected);
+        ggml_backend_tensor_get(contiguous, actual_cont.data(), 0, actual_cont.size());
+        CHECK(actual_cont == expected);
 
         ggml_backend_buffer_free(buffer);
         ggml_free(ctx);

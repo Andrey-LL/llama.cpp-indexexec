@@ -1418,6 +1418,85 @@ int64_t ggml_nrows(const struct ggml_tensor * tensor) {
     return tensor->ne[1]*tensor->ne[2]*tensor->ne[3];
 }
 
+static bool ggml_is_indexexec_native_type(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IDXEXEC_STRUCT32:
+        case GGML_TYPE_IDXEXEC_MASK32:
+        case GGML_TYPE_IDXEXEC_MASK32_S64:
+        case GGML_TYPE_IDXEXEC_MASK32_S128:
+        case GGML_TYPE_IDXEXEC_MASK32_F32T:
+        case GGML_TYPE_IDXEXEC_MASK32_S32:
+        case GGML_TYPE_IDXEXEC_MASK32_S16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Compute the physical allocation for an owning IndexExec tensor. The packed
+// format is tiled across output channels, so ggml_row_size() is not its storage
+// size when ne[1] is not a multiple of 32. Mask32_F32T also has a tensor footer.
+static bool ggml_nbytes_indexexec(
+        enum ggml_type type,
+        const int64_t ne[GGML_MAX_DIMS],
+        size_t * result) {
+    if (!ggml_is_indexexec_native_type(type)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (ne[i] <= 0) {
+            *result = 0;
+            return true;
+        }
+    }
+
+    const uint64_t group = (uint64_t) ggml_blck_size(type);
+    const uint64_t tile_bytes = 32 * (uint64_t) ggml_type_size(type);
+    if ((uint64_t) ne[0] % group != 0) {
+        return false;
+    }
+
+    const uint64_t tiles = (uint64_t) ne[1] / 32 + ((uint64_t) ne[1] % 32 != 0);
+    const uint64_t expert_axis = (uint64_t) ne[2];
+    const uint64_t expert_lanes = (uint64_t) ne[3];
+    if (expert_lanes != 0 && expert_axis > UINT64_MAX / expert_lanes) {
+        return false;
+    }
+    const uint64_t experts = expert_axis * expert_lanes;
+    const uint64_t blocks = (uint64_t) ne[0] / group;
+    if (tiles != 0 && experts > UINT64_MAX / tiles) {
+        return false;
+    }
+    const uint64_t tile_experts = tiles * experts;
+    if (blocks != 0 && tile_experts > UINT64_MAX / blocks) {
+        return false;
+    }
+    const uint64_t tile_blocks = tile_experts * blocks;
+    const size_t footer = type == GGML_TYPE_IDXEXEC_MASK32_F32T ? sizeof(float) : 0;
+    if (tile_blocks > (SIZE_MAX - footer) / tile_bytes) {
+        return false;
+    }
+
+    *result = (size_t) tile_blocks * tile_bytes + footer;
+    return true;
+}
+
+static bool ggml_is_indexexec_full_view(const struct ggml_tensor * tensor) {
+    const struct ggml_tensor * source = tensor->view_src;
+    if (source == NULL) {
+        return true;
+    }
+    if (tensor->view_offs != 0 || tensor->type != source->type) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (tensor->ne[i] != source->ne[i] || tensor->nb[i] != source->nb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 size_t ggml_nbytes(const struct ggml_tensor * tensor) {
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
         if (tensor->ne[i] <= 0) {
@@ -1425,32 +1504,13 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         }
     }
 
-    if (tensor->view_src == NULL &&
-        (tensor->type == GGML_TYPE_IDXEXEC_STRUCT32 ||
-         tensor->type == GGML_TYPE_IDXEXEC_MASK32 ||
-         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S64 ||
-         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S128 ||
-         tensor->type == GGML_TYPE_IDXEXEC_MASK32_F32T ||
-         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S32 ||
-         tensor->type == GGML_TYPE_IDXEXEC_MASK32_S16)) {
-        const bool tensor_scale = tensor->type == GGML_TYPE_IDXEXEC_MASK32_F32T;
-        const uint64_t group = (uint64_t) ggml_blck_size(tensor->type);
-        const uint64_t tile_bytes = 32 * (uint64_t) ggml_type_size(tensor->type);
-        if ((uint64_t)tensor->ne[0] % group != 0) return 0;
-        const uint64_t n = (uint64_t) tensor->ne[1];
-        const uint64_t tiles = n / 32 + (n % 32 != 0);
-        const uint64_t expert_axis = (uint64_t) tensor->ne[2];
-        const uint64_t expert_lanes = (uint64_t) tensor->ne[3];
-        if (expert_lanes != 0 && expert_axis > UINT64_MAX / expert_lanes) return 0;
-        const uint64_t experts = expert_axis * expert_lanes;
-        const uint64_t blocks = (uint64_t) tensor->ne[0] / group;
-        if (tiles != 0 && experts > UINT64_MAX / tiles) return 0;
-        const uint64_t tile_experts = tiles * experts;
-        if (blocks != 0 && tile_experts > UINT64_MAX / blocks) return 0;
-        const uint64_t tile_blocks = tile_experts * blocks;
-        const size_t footer = tensor_scale ? sizeof(float) : 0;
-        if (tile_blocks > (SIZE_MAX - footer) / tile_bytes) return 0;
-        return (size_t) tile_blocks * tile_bytes + footer;
+    if (ggml_is_indexexec_native_type(tensor->type)) {
+        size_t nbytes = 0;
+        if (!ggml_is_indexexec_full_view(tensor) ||
+            !ggml_nbytes_indexexec(tensor->type, tensor->ne, &nbytes)) {
+            return 0;
+        }
+        return nbytes;
     }
 
     size_t nbytes;
@@ -1946,9 +2006,18 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         view_src   = view_src->view_src;
     }
 
-    size_t data_size = ggml_row_size(type, ne[0]);
-    for (int i = 1; i < n_dims; i++) {
-        data_size *= ne[i];
+    size_t data_size = 0;
+    if (view_src == NULL && ggml_is_indexexec_native_type(type)) {
+        int64_t ne_full[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
+        for (int i = 0; i < n_dims; i++) {
+            ne_full[i] = ne[i];
+        }
+        GGML_ASSERT(ggml_nbytes_indexexec(type, ne_full, &data_size));
+    } else {
+        data_size = ggml_row_size(type, ne[0]);
+        for (int i = 1; i < n_dims; i++) {
+            data_size *= ne[i];
+        }
     }
 
     GGML_ASSERT(view_src == NULL || data_size == 0 || data_size + view_offs <= ggml_nbytes(view_src));
