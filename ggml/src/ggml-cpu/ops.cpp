@@ -357,9 +357,15 @@ static void ggml_compute_forward_dup_bytes(
     if (ggml_compute_is_indexexec_native_type(src0->type)) {
         GGML_ASSERT(ggml_are_same_shape(src0, dst));
         GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst));
+        const int64_t n_elements = ggml_nelements(src0);
+        GGML_ASSERT(n_elements >= 0 && ggml_nelements(dst) == n_elements);
         const size_t src_bytes = ggml_nbytes(src0);
         const size_t dst_bytes = ggml_nbytes(dst);
-        GGML_ASSERT(src_bytes == dst_bytes);
+        if (n_elements == 0) {
+            GGML_ASSERT(src_bytes == 0 && dst_bytes == 0);
+            return;
+        }
+        GGML_ASSERT(src_bytes > 0 && src_bytes == dst_bytes);
 
         const size_t ith = (size_t) params->ith;
         const size_t nth = (size_t) params->nth;

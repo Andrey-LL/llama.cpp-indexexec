@@ -30,7 +30,11 @@ from .constants import (
     ExpertGatingFuncType,
 )
 
-from .quants import quant_shape_from_byte_shape
+from .quants import (
+    is_indexexec_native_type,
+    quant_shape_from_byte_shape,
+    quant_shape_to_byte_shape,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -360,7 +364,17 @@ class GGUFWriter:
                 raise ValueError("Only F16, F32, F64, I8, I16, I32, I64 tensors are supported for now")
         else:
             dtype = raw_dtype
-            if tensor_dtype == np.uint8:
+            if is_indexexec_native_type(raw_dtype):
+                if np.dtype(tensor_dtype) not in (np.dtype(np.uint8), np.dtype(np.int8)):
+                    raise ValueError(f"{raw_dtype.name} payload must use uint8 or int8 storage")
+                physical_shape = quant_shape_to_byte_shape(tensor_shape, raw_dtype)
+                expected_nbytes = prod(physical_shape)
+                if tensor_nbytes != expected_nbytes:
+                    raise ValueError(
+                        f"{raw_dtype.name} logical shape {tuple(tensor_shape)} requires "
+                        f"{expected_nbytes} physical bytes, got {tensor_nbytes}"
+                    )
+            elif tensor_dtype == np.uint8:
                 tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
 
         # make sure there is at least one tensor before splitting
@@ -383,6 +397,18 @@ class GGUFWriter:
         # if tensor endianness is not passed, assume it's native to system
         if tensor_endianess is None:
             tensor_endianess = GGUFEndian.BIG if sys.byteorder == 'big' else GGUFEndian.LITTLE
+
+        if raw_dtype is not None and is_indexexec_native_type(raw_dtype):
+            if raw_shape is None:
+                raise ValueError(f"{raw_dtype.name} requires raw_shape with its logical tensor dimensions")
+            if tensor.dtype not in (np.dtype(np.uint8), np.dtype(np.int8)):
+                raise ValueError(f"{raw_dtype.name} payload must use uint8 or int8 storage")
+            expected_nbytes = prod(quant_shape_to_byte_shape(raw_shape, raw_dtype))
+            if tensor.nbytes != expected_nbytes:
+                raise ValueError(
+                    f"{raw_dtype.name} logical shape {tuple(raw_shape)} requires "
+                    f"{expected_nbytes} physical bytes, got {tensor.nbytes}"
+                )
 
         if tensor_endianess != self.endianess:
             # Don't byteswap inplace since lazy copies cannot handle it

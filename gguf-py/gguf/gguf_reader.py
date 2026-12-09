@@ -13,7 +13,7 @@ from typing import Any, Literal, NamedTuple, TypeVar, Union
 import numpy as np
 import numpy.typing as npt
 
-from .quants import quant_shape_to_byte_shape
+from .quants import is_indexexec_native_type, quant_shape_to_byte_shape
 
 if __name__ == "__main__":
     from pathlib import Path
@@ -349,15 +349,7 @@ class GGUFReader:
                 n_elems *= int(dim)
             np_dims = tuple(reversed(dims.tolist()))
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
-            idxexec_tiled = ggml_type in (
-                GGMLQuantizationType.IDXEXEC_STRUCT32,
-                GGMLQuantizationType.IDXEXEC_MASK32,
-                GGMLQuantizationType.IDXEXEC_MASK32_S64,
-                GGMLQuantizationType.IDXEXEC_MASK32_S128,
-                GGMLQuantizationType.IDXEXEC_MASK32_F32T,
-                GGMLQuantizationType.IDXEXEC_MASK32_S32,
-                GGMLQuantizationType.IDXEXEC_MASK32_S16,
-            )
+            idxexec_tiled = is_indexexec_native_type(ggml_type)
             if idxexec_tiled:
                 byte_shape = quant_shape_to_byte_shape(np_dims, ggml_type)
                 n_bytes = byte_shape[0]

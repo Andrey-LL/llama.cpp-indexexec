@@ -1406,19 +1406,48 @@ void ggml_print_objects(const struct ggml_context * ctx) {
     GGML_LOG_INFO("%s: --- end ---\n", __func__);
 }
 
-int64_t ggml_nelements(const struct ggml_tensor * tensor) {
+static bool ggml_nelements_checked(
+        const struct ggml_tensor * tensor,
+        const int first_dim,
+        int64_t * result) {
     static_assert(GGML_MAX_DIMS == 4, "GGML_MAX_DIMS is not 4 - update this function");
 
-    return tensor->ne[0]*tensor->ne[1]*tensor->ne[2]*tensor->ne[3];
+    bool is_empty = false;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (tensor->ne[i] < 0) {
+            return false;
+        }
+        if (i >= first_dim && tensor->ne[i] == 0) {
+            is_empty = true;
+        }
+    }
+    if (is_empty) {
+        *result = 0;
+        return true;
+    }
+
+    int64_t count = 1;
+    for (int i = first_dim; i < GGML_MAX_DIMS; ++i) {
+        if (count > INT64_MAX / tensor->ne[i]) {
+            return false;
+        }
+        count *= tensor->ne[i];
+    }
+    *result = count;
+    return true;
+}
+
+int64_t ggml_nelements(const struct ggml_tensor * tensor) {
+    int64_t result = 0;
+    return ggml_nelements_checked(tensor, 0, &result) ? result : -1;
 }
 
 int64_t ggml_nrows(const struct ggml_tensor * tensor) {
-    static_assert(GGML_MAX_DIMS == 4, "GGML_MAX_DIMS is not 4 - update this function");
-
-    return tensor->ne[1]*tensor->ne[2]*tensor->ne[3];
+    int64_t result = 0;
+    return ggml_nelements_checked(tensor, 1, &result) ? result : -1;
 }
 
-static bool ggml_is_indexexec_native_type(enum ggml_type type) {
+bool ggml_is_indexexec_native_type_internal(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_IDXEXEC_STRUCT32:
         case GGML_TYPE_IDXEXEC_MASK32:
@@ -1436,23 +1465,33 @@ static bool ggml_is_indexexec_native_type(enum ggml_type type) {
 // Compute the physical allocation for an owning IndexExec tensor. The packed
 // format is tiled across output channels, so ggml_row_size() is not its storage
 // size when ne[1] is not a multiple of 32. Mask32_F32T also has a tensor footer.
-static bool ggml_nbytes_indexexec(
+bool ggml_nbytes_indexexec_checked(
         enum ggml_type type,
         const int64_t ne[GGML_MAX_DIMS],
         size_t * result) {
-    if (!ggml_is_indexexec_native_type(type)) {
+    if (!ggml_is_indexexec_native_type_internal(type)) {
         return false;
     }
+    bool is_empty = false;
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-        if (ne[i] <= 0) {
-            *result = 0;
-            return true;
+        if (ne[i] < 0) {
+            return false;
         }
+        is_empty |= ne[i] == 0;
     }
 
     const uint64_t group = (uint64_t) ggml_blck_size(type);
-    const uint64_t tile_bytes = 32 * (uint64_t) ggml_type_size(type);
-    if ((uint64_t) ne[0] % group != 0) {
+    const size_t type_size = ggml_type_size(type);
+    if (group == 0 || type_size == 0 || (uint64_t) ne[0] % group != 0) {
+        return false;
+    }
+    if (is_empty) {
+        *result = 0;
+        return true;
+    }
+
+    size_t tile_bytes = 0;
+    if (!ggml_checked_mul_size_internal(type_size, 32, &tile_bytes)) {
         return false;
     }
 
@@ -1473,7 +1512,7 @@ static bool ggml_nbytes_indexexec(
     }
     const uint64_t tile_blocks = tile_experts * blocks;
     const size_t footer = type == GGML_TYPE_IDXEXEC_MASK32_F32T ? sizeof(float) : 0;
-    if (tile_blocks > (SIZE_MAX - footer) / tile_bytes) {
+    if (tile_bytes == 0 || tile_blocks > (SIZE_MAX - footer) / tile_bytes) {
         return false;
     }
 
@@ -1498,33 +1537,53 @@ static bool ggml_is_indexexec_full_view(const struct ggml_tensor * tensor) {
 }
 
 size_t ggml_nbytes(const struct ggml_tensor * tensor) {
+    bool is_empty = false;
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-        if (tensor->ne[i] <= 0) {
+        if (tensor->ne[i] < 0) {
             return 0;
         }
+        is_empty |= tensor->ne[i] == 0;
     }
+    if (is_empty) return 0;
 
-    if (ggml_is_indexexec_native_type(tensor->type)) {
+    if (ggml_is_indexexec_native_type_internal(tensor->type)) {
         size_t nbytes = 0;
         if (!ggml_is_indexexec_full_view(tensor) ||
-            !ggml_nbytes_indexexec(tensor->type, tensor->ne, &nbytes)) {
+            !ggml_nbytes_indexexec_checked(tensor->type, tensor->ne, &nbytes)) {
             return 0;
         }
         return nbytes;
     }
 
-    size_t nbytes;
+    size_t nbytes = 0;
     const size_t blck_size = ggml_blck_size(tensor->type);
+    const size_t type_size = ggml_type_size(tensor->type);
+    if (blck_size == 0 || type_size == 0 || ggml_nelements(tensor) < 0) {
+        return 0;
+    }
     if (blck_size == 1) {
-        nbytes = ggml_type_size(tensor->type);
+        nbytes = type_size;
         for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-            nbytes += (tensor->ne[i] - 1)*tensor->nb[i];
+            size_t term = 0;
+            if (!ggml_checked_mul_size_internal((size_t) (tensor->ne[i] - 1), tensor->nb[i], &term) ||
+                term > SIZE_MAX - nbytes) {
+                return 0;
+            }
+            nbytes += term;
         }
     }
     else {
-        nbytes = tensor->ne[0]*tensor->nb[0]/blck_size;
+        if (tensor->ne[0] % (int64_t) blck_size != 0 ||
+            !ggml_checked_mul_size_internal((size_t) (tensor->ne[0] / (int64_t) blck_size), tensor->nb[0], &nbytes)) {
+            return 0;
+        }
         for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-            nbytes += (tensor->ne[i] - 1)*tensor->nb[i];
+            size_t term = 0;
+            if (!ggml_checked_mul_size_internal((size_t) (tensor->ne[i] - 1), tensor->nb[i], &term) ||
+                term > SIZE_MAX - nbytes) {
+                return 0;
+            }
+            nbytes += term;
         }
     }
 
@@ -1532,13 +1591,17 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
     // packed row payload. It is not part of any logical row. A view does not
     // own that tensor-wide footer, so only owning tensors include it here.
     if (tensor->type == GGML_TYPE_I2_S && tensor->view_src == NULL) {
+        if (nbytes > SIZE_MAX - 32) {
+            return 0;
+        }
         nbytes += 32;
     }
     return nbytes;
 }
 
 size_t ggml_nbytes_pad(const struct ggml_tensor * tensor) {
-    return GGML_PAD(ggml_nbytes(tensor), GGML_MEM_ALIGN);
+    size_t padded = 0;
+    return ggml_checked_pad_size_internal(ggml_nbytes(tensor), GGML_MEM_ALIGN, &padded) ? padded : 0;
 }
 
 int64_t ggml_blck_size(enum ggml_type type) {
@@ -1855,7 +1918,12 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         params.mem_size = GGML_MEM_ALIGN;
     }
 
-    const size_t mem_size = params.mem_buffer ? params.mem_size : GGML_PAD(params.mem_size, GGML_MEM_ALIGN);
+    size_t mem_size = params.mem_size;
+    if (!params.mem_buffer && !ggml_checked_pad_size_internal(params.mem_size, GGML_MEM_ALIGN, &mem_size)) {
+        GGML_LOG_WARN("%s: context size cannot be represented after alignment\n", __func__);
+        GGML_FREE(ctx);
+        return NULL;
+    }
 
     *ctx = (struct ggml_context) {
         /*.mem_size           =*/ mem_size,
@@ -2007,16 +2075,31 @@ static struct ggml_tensor * ggml_new_tensor_impl(
     }
 
     size_t data_size = 0;
-    if (view_src == NULL && ggml_is_indexexec_native_type(type)) {
+    if (view_src == NULL && ggml_is_indexexec_native_type_internal(type)) {
         int64_t ne_full[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
         for (int i = 0; i < n_dims; i++) {
             ne_full[i] = ne[i];
         }
-        GGML_ASSERT(ggml_nbytes_indexexec(type, ne_full, &data_size));
+        GGML_ASSERT(ggml_nbytes_indexexec_checked(type, ne_full, &data_size));
     } else {
-        data_size = ggml_row_size(type, ne[0]);
-        for (int i = 1; i < n_dims; i++) {
-            data_size *= ne[i];
+        bool is_empty = false;
+        for (int i = 0; i < n_dims; ++i) {
+            GGML_ASSERT(ne[i] >= 0);
+            is_empty |= ne[i] == 0;
+        }
+        if (!is_empty) {
+            const int64_t block_size = ggml_blck_size(type);
+            const size_t type_size = ggml_type_size(type);
+            GGML_ASSERT(block_size > 0 && ne[0] % block_size == 0);
+            GGML_ASSERT(ggml_checked_mul_size_internal(
+                    type_size, (size_t) (ne[0] / block_size), &data_size));
+            for (int i = 1; i < n_dims; i++) {
+                GGML_ASSERT(ggml_checked_mul_size_internal(data_size, (size_t) ne[i], &data_size));
+            }
+            if (view_src == NULL && type == GGML_TYPE_I2_S) {
+                GGML_ASSERT(data_size <= SIZE_MAX - 32);
+                data_size += 32;
+            }
         }
     }
 

@@ -24,10 +24,15 @@ else()
     target_compile_features(llama-idxexec-convert PRIVATE cxx_std_17)
     if (LLAMA_BUILD_TESTS)
         find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        add_executable(test-indexexec-gguf-roundtrip
+            ${CMAKE_SOURCE_DIR}/tests/test-indexexec-gguf-roundtrip.cpp)
+        target_link_libraries(test-indexexec-gguf-roundtrip PRIVATE ${LLAMA_IDXEXEC_GGML_BASE_TARGET})
+        target_compile_features(test-indexexec-gguf-roundtrip PRIVATE cxx_std_17)
         add_test(NAME test-idxexec-convert
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_SOURCE_DIR}/tests/test-idxexec-convert.py
-                $<TARGET_FILE:llama-idxexec-convert>)
+                $<TARGET_FILE:llama-idxexec-convert>
+                $<TARGET_FILE:test-indexexec-gguf-roundtrip>)
         set_tests_properties(test-idxexec-convert PROPERTIES LABELS converter)
     endif()
     if (LLAMA_TOOLS_INSTALL)

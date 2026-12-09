@@ -227,6 +227,102 @@ struct gguf_context {
     void * data = nullptr;
 };
 
+static bool gguf_tensor_nbytes_checked(const struct ggml_tensor * tensor, size_t * result) {
+    const int64_t n_elements = ggml_nelements(tensor);
+    if (n_elements < 0) {
+        return false;
+    }
+    if (ggml_is_indexexec_native_type_internal(tensor->type)) {
+        return ggml_nbytes_indexexec_checked(tensor->type, tensor->ne, result);
+    }
+
+    const int64_t block_size = ggml_blck_size(tensor->type);
+    const size_t type_size = ggml_type_size(tensor->type);
+    if (block_size <= 0 || type_size == 0 || tensor->ne[0] % block_size != 0) {
+        return false;
+    }
+    if (n_elements == 0) {
+        *result = 0;
+        return true;
+    }
+
+    const uint64_t blocks = (uint64_t) n_elements / (uint64_t) block_size;
+    if (blocks > SIZE_MAX / type_size) {
+        return false;
+    }
+    size_t nbytes = (size_t) blocks * type_size;
+    if (tensor->type == GGML_TYPE_I2_S) {
+        if (nbytes > SIZE_MAX - 32) {
+            return false;
+        }
+        nbytes += 32;
+    }
+    *result = nbytes;
+    return true;
+}
+
+static bool gguf_tensor_nbytes_as_type_checked(
+        const struct ggml_tensor * tensor,
+        enum ggml_type type,
+        size_t * result) {
+    struct ggml_tensor typed = *tensor;
+    typed.type = type;
+    return gguf_tensor_nbytes_checked(&typed, result);
+}
+
+static bool gguf_tensor_strides_checked(struct ggml_tensor * tensor) {
+    const int64_t n_elements = ggml_nelements(tensor);
+    const int64_t block_size = ggml_blck_size(tensor->type);
+    const size_t type_size = ggml_type_size(tensor->type);
+    if (n_elements < 0 || block_size <= 0 || type_size == 0 || tensor->ne[0] % block_size != 0) {
+        return false;
+    }
+
+    tensor->nb[0] = type_size;
+    if (n_elements == 0) {
+        for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+            tensor->nb[i] = 0;
+        }
+        return true;
+    }
+
+    const uint64_t row_blocks = (uint64_t) (tensor->ne[0] / block_size);
+    if (row_blocks > SIZE_MAX ||
+        !ggml_checked_mul_size_internal(type_size, (size_t) row_blocks, &tensor->nb[1])) {
+        return false;
+    }
+    for (int i = 2; i < GGML_MAX_DIMS; ++i) {
+        if ((uint64_t) tensor->ne[i - 1] > SIZE_MAX ||
+            !ggml_checked_mul_size_internal(tensor->nb[i - 1], (size_t) tensor->ne[i - 1], &tensor->nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool gguf_padded_size_checked(size_t nbytes, size_t alignment, size_t * result) {
+    return ggml_checked_pad_size_internal(nbytes, alignment, result);
+}
+
+static bool gguf_add_size_checked(size_t a, size_t b, size_t * result) {
+    if (b > SIZE_MAX - a) {
+        return false;
+    }
+    *result = a + b;
+    return true;
+}
+
+static bool gguf_advance_size_checked(size_t nbytes, size_t alignment, size_t * offset) {
+    size_t padded = 0;
+    size_t next = 0;
+    if (!gguf_padded_size_checked(nbytes, alignment, &padded) ||
+        !gguf_add_size_checked(*offset, padded, &next)) {
+        return false;
+    }
+    *offset = next;
+    return true;
+}
+
 struct gguf_reader {
     gguf_reader(
             gguf_reader_callback_t callback,
@@ -663,6 +759,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             break;
         }
 
+        int64_t n_elements = -1;
+
         // tensor shape
         {
             uint32_t n_dims = 0;
@@ -688,16 +786,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 }
             }
 
-            // check that the total number of elements is representable
-            // (a zero-element tensor is trivially representable; the guard also avoids a division by zero below)
-            if (ok && ggml_nelements(&info.t) > 0 &&
-                ((INT64_MAX/info.t.ne[1] <= info.t.ne[0]) ||
-                 (INT64_MAX/info.t.ne[2] <= info.t.ne[0]*info.t.ne[1]) ||
-                 (INT64_MAX/info.t.ne[3] <= info.t.ne[0]*info.t.ne[1]*info.t.ne[2]))) {
-
+            // ggml_nelements() returns -1 when the product cannot be
+            // represented by int64_t. Empty tensors are represented by 0.
+            n_elements = ggml_nelements(&info.t);
+            if (ok && n_elements < 0) {
                 GGML_LOG_ERROR("%s: total number of elements in tensor '%s' with shape "
-                    "(%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") is >= %" PRIi64 "\n",
-                    __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], INT64_MAX);
+                    "(%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") is not representable\n",
+                    __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3]);
                 ok = false;
                 break;
             }
@@ -722,7 +817,6 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 ok = false;
                 break;
             }
-            const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
 
             // check that row size is divisible by block size
@@ -734,19 +828,24 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 break;
             }
 
-            // check that the size of the tensor in bytes is representable
-            if (ok && uint64_t(ggml_nelements(&info.t)/ggml_blck_size(info.t.type)) > SIZE_MAX/ggml_type_size(info.t.type)) {
+            // Check physical storage independently from the logical element
+            // count. Native IndexExec formats are output-tiled, and I2_S has
+            // a tensor-wide footer outside its logical rows.
+            size_t tensor_nbytes = 0;
+            const bool tensor_size_ok = gguf_tensor_nbytes_checked(&info.t, &tensor_nbytes);
+            if (!tensor_size_ok) {
                 GGML_LOG_ERROR("%s: tensor '%s' with shape (%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") has a size in bytes > %zu\n",
                     __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], SIZE_MAX);
                 ok = false;
                 break;
             }
 
-            // calculate byte offsets given the tensor shape and type
-            info.t.nb[0] = type_size;
-            info.t.nb[1] = info.t.nb[0]*(info.t.ne[0]/blck_size);
-            for (int j = 2; j < GGML_MAX_DIMS; ++j) {
-                info.t.nb[j] = info.t.nb[j - 1]*info.t.ne[j - 1];
+            // Calculate byte offsets given the tensor shape and type without
+            // allowing stride multiplication to wrap.
+            if (!gguf_tensor_strides_checked(&info.t)) {
+                GGML_LOG_ERROR("%s: tensor '%s' has an unrepresentable byte stride\n", __func__, info.t.name);
+                ok = false;
+                break;
             }
         }
         if (!ok) {
@@ -767,7 +866,10 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     GGML_ASSERT(int64_t(ctx->info.size()) == n_tensors);
 
     // we require the data section to be aligned, so take into account any padding
-    if (n_tensors > 0 && !gr.seek(GGML_PAD(gr.tell(), ctx->alignment))) {
+    size_t data_section_offset = gr.tell();
+    if (n_tensors > 0 &&
+        (!ggml_checked_pad_size_internal(gr.tell(), ctx->alignment, &data_section_offset) ||
+         !gr.seek(data_section_offset))) {
         GGML_LOG_ERROR("%s: failed to seek to beginning of data section\n", __func__);
         gguf_free(ctx);
         return nullptr;
@@ -799,44 +901,33 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 if (ti.offset != size_if_q2) offsets_match_q2 = false;
                 if (ti.offset != size_if_i2_v4) offsets_match_i2_v4 = false;
 
-                const size_t nrows = ggml_nrows(&ti.t);
-                const size_t nbytes_q2 = ggml_nbytes(&ti.t);
-                size_t nbytes_i2_v4 = nbytes_q2;
-                if (ti.t.type == GGML_TYPE_Q2_0) {
-                    has_q2 = true;
-                    if (ti.t.ne[0] % ggml_blck_size(GGML_TYPE_I2_V_4) != 0) {
-                        offsets_match_i2_v4 = false;
-                    } else {
-                        const size_t row_bytes = ggml_row_size(GGML_TYPE_I2_V_4, ti.t.ne[0]);
-                        if (nrows != 0 && row_bytes > SIZE_MAX / nrows) {
-                            offsets_match_i2_v4 = false;
-                        } else {
-                            nbytes_i2_v4 = row_bytes * nrows;
-                        }
-                    }
-                }
-
-                const size_t padded_q2 = GGML_PAD(nbytes_q2, ctx->alignment);
-                const size_t padded_i2_v4 = GGML_PAD(nbytes_i2_v4, ctx->alignment);
-                if (SIZE_MAX - size_if_q2 < padded_q2 ||
-                    SIZE_MAX - size_if_i2_v4 < padded_i2_v4) {
+                size_t nbytes_q2 = 0;
+                if (!gguf_tensor_nbytes_checked(&ti.t, &nbytes_q2)) {
                     offsets_match_q2 = false;
                     offsets_match_i2_v4 = false;
                     break;
                 }
-                size_if_q2 += padded_q2;
-                size_if_i2_v4 += padded_i2_v4;
+                size_t nbytes_i2_v4 = nbytes_q2;
+                if (ti.t.type == GGML_TYPE_Q2_0) {
+                    has_q2 = true;
+                    if (!gguf_tensor_nbytes_as_type_checked(&ti.t, GGML_TYPE_I2_V_4, &nbytes_i2_v4)) {
+                        offsets_match_i2_v4 = false;
+                    }
+                }
+
+                if (!gguf_advance_size_checked(nbytes_q2, ctx->alignment, &size_if_q2) ||
+                    !gguf_advance_size_checked(nbytes_i2_v4, ctx->alignment, &size_if_i2_v4)) {
+                    offsets_match_q2 = false;
+                    offsets_match_i2_v4 = false;
+                    break;
+                }
             }
 
             if (has_q2 && offsets_match_i2_v4 && !offsets_match_q2) {
                 for (gguf_tensor_info & ti : ctx->info) {
                     if (ti.t.type != GGML_TYPE_Q2_0) continue;
                     ti.t.type = GGML_TYPE_I2_V_4;
-                    ti.t.nb[0] = ggml_type_size(ti.t.type);
-                    ti.t.nb[1] = ti.t.nb[0] * (ti.t.ne[0] / ggml_blck_size(ti.t.type));
-                    for (int j = 2; j < GGML_MAX_DIMS; ++j) {
-                        ti.t.nb[j] = ti.t.nb[j - 1] * ti.t.ne[j - 1];
-                    }
+                    GGML_ASSERT(gguf_tensor_strides_checked(&ti.t));
                 }
                 gguf_set_val_u32(ctx, "general.file_type", GGML_FTYPE_MOSTLY_I2_V_4);
                 GGML_LOG_INFO("%s: normalized legacy I2_V_4 tensor ids from 42 to %d in memory\n",
@@ -874,39 +965,33 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 if (ti.offset != size_if_nvfp4) offsets_match_nvfp4 = false;
                 if (ti.offset != size_if_stq1) offsets_match_stq1 = false;
 
-                const size_t nrows = ggml_nrows(&ti.t);
-                const size_t nbytes_nvfp4 = ggml_nbytes(&ti.t);
-                size_t nbytes_stq1 = nbytes_nvfp4;
-                if (ti.t.type == GGML_TYPE_NVFP4) {
-                    has_nvfp4_id = true;
-                    if (ti.t.ne[0] % ggml_blck_size(GGML_TYPE_STQ1_0) != 0) {
-                        offsets_match_stq1 = false;
-                    } else {
-                        nbytes_stq1 = ggml_row_size(GGML_TYPE_STQ1_0, ti.t.ne[0]) * nrows;
-                    }
-                }
-
-                const size_t padded_nvfp4 = GGML_PAD(nbytes_nvfp4, ctx->alignment);
-                const size_t padded_stq1 = GGML_PAD(nbytes_stq1, ctx->alignment);
-                if (SIZE_MAX - size_if_nvfp4 < padded_nvfp4 ||
-                    SIZE_MAX - size_if_stq1 < padded_stq1) {
+                size_t nbytes_nvfp4 = 0;
+                if (!gguf_tensor_nbytes_checked(&ti.t, &nbytes_nvfp4)) {
                     offsets_match_nvfp4 = false;
                     offsets_match_stq1 = false;
                     break;
                 }
-                size_if_nvfp4 += padded_nvfp4;
-                size_if_stq1 += padded_stq1;
+                size_t nbytes_stq1 = nbytes_nvfp4;
+                if (ti.t.type == GGML_TYPE_NVFP4) {
+                    has_nvfp4_id = true;
+                    if (!gguf_tensor_nbytes_as_type_checked(&ti.t, GGML_TYPE_STQ1_0, &nbytes_stq1)) {
+                        offsets_match_stq1 = false;
+                    }
+                }
+
+                if (!gguf_advance_size_checked(nbytes_nvfp4, ctx->alignment, &size_if_nvfp4) ||
+                    !gguf_advance_size_checked(nbytes_stq1, ctx->alignment, &size_if_stq1)) {
+                    offsets_match_nvfp4 = false;
+                    offsets_match_stq1 = false;
+                    break;
+                }
             }
 
             if (has_nvfp4_id && !offsets_match_nvfp4 && offsets_match_stq1) {
                 for (gguf_tensor_info & ti : ctx->info) {
                     if (ti.t.type != GGML_TYPE_NVFP4) continue;
                     ti.t.type = GGML_TYPE_STQ1_0;
-                    ti.t.nb[0] = ggml_type_size(ti.t.type);
-                    ti.t.nb[1] = ti.t.nb[0] * (ti.t.ne[0] / ggml_blck_size(ti.t.type));
-                    for (int j = 2; j < GGML_MAX_DIMS; ++j) {
-                        ti.t.nb[j] = ti.t.nb[j - 1] * ti.t.ne[j - 1];
-                    }
+                    GGML_ASSERT(gguf_tensor_strides_checked(&ti.t));
                 }
                 gguf_set_val_u32(ctx, "general.file_type", GGML_FTYPE_MOSTLY_STQ1_0);
                 GGML_LOG_INFO("%s: normalized legacy Hy-MT2 STQ1_0 tensor ids from 40 to %d in memory\n",
@@ -936,28 +1021,26 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 offsets_match_legacy_q2 = false;
             }
 
-            const size_t nrows = ggml_nrows(&ti.t);
-            const size_t nbytes_q2_0 = ggml_nbytes(&ti.t);
-            size_t nbytes_legacy_q2 = nbytes_q2_0;
-            if (ti.t.type == GGML_TYPE_Q2_0) {
-                has_q2_0 = true;
-                if (ti.t.ne[0] % ggml_blck_size(GGML_TYPE_PQ2_0) != 0) {
-                    offsets_match_legacy_q2 = false;
-                } else {
-                    nbytes_legacy_q2 = ggml_row_size(GGML_TYPE_PQ2_0, ti.t.ne[0]) * nrows;
-                }
-            }
-
-            const size_t padded_q2_0 = GGML_PAD(nbytes_q2_0, ctx->alignment);
-            const size_t padded_legacy_q2 = GGML_PAD(nbytes_legacy_q2, ctx->alignment);
-            if (SIZE_MAX - size_if_q2_0 < padded_q2_0 ||
-                SIZE_MAX - size_if_legacy_q2 < padded_legacy_q2) {
+            size_t nbytes_q2_0 = 0;
+            if (!gguf_tensor_nbytes_checked(&ti.t, &nbytes_q2_0)) {
                 offsets_match_q2_0 = false;
                 offsets_match_legacy_q2 = false;
                 break;
             }
-            size_if_q2_0 += padded_q2_0;
-            size_if_legacy_q2 += padded_legacy_q2;
+            size_t nbytes_legacy_q2 = nbytes_q2_0;
+            if (ti.t.type == GGML_TYPE_Q2_0) {
+                has_q2_0 = true;
+                if (!gguf_tensor_nbytes_as_type_checked(&ti.t, GGML_TYPE_PQ2_0, &nbytes_legacy_q2)) {
+                    offsets_match_legacy_q2 = false;
+                }
+            }
+
+            if (!gguf_advance_size_checked(nbytes_q2_0, ctx->alignment, &size_if_q2_0) ||
+                !gguf_advance_size_checked(nbytes_legacy_q2, ctx->alignment, &size_if_legacy_q2)) {
+                offsets_match_q2_0 = false;
+                offsets_match_legacy_q2 = false;
+                break;
+            }
         }
 
         if (has_q2_0 && !offsets_match_q2_0 && offsets_match_legacy_q2) {
@@ -965,11 +1048,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             for (gguf_tensor_info & ti : ctx->info) {
                 if (ti.t.type == GGML_TYPE_Q2_0) {
                     ti.t.type = GGML_TYPE_PQ2_0;
-                    ti.t.nb[0] = ggml_type_size(ti.t.type);
-                    ti.t.nb[1] = ti.t.nb[0]*(ti.t.ne[0]/ggml_blck_size(ti.t.type));
-                    for (int j = 2; j < GGML_MAX_DIMS; ++j) {
-                        ti.t.nb[j] = ti.t.nb[j - 1]*ti.t.ne[j - 1];
-                    }
+                    GGML_ASSERT(gguf_tensor_strides_checked(&ti.t));
                 }
             }
         }
@@ -980,12 +1059,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         ctx->size = 0;
         size_t size_if_legacy_q2 = 0; // see the legacy Q2_0 layout hint below
         bool   has_q2_0          = false;
+        bool   legacy_q2_size_ok = true;
         for (size_t i = 0; i < ctx->info.size(); ++i) {
             const gguf_tensor_info & ti = ctx->info[i];
             if (ti.offset != ctx->size) {
                 GGML_LOG_ERROR("%s: tensor '%s' has offset %" PRIu64 ", expected %zu\n",
                     __func__, ti.t.name, ti.offset, ctx->size);
-                if (has_q2_0 && ti.offset == size_if_legacy_q2) {
+                if (has_q2_0 && legacy_q2_size_ok && ti.offset == size_if_legacy_q2) {
                     GGML_LOG_ERROR("%s: this file matches the legacy Prism Q2_0 layout (group size 128 stored as ggml type id 42), "
                         "but this build reads Q2_0 as the official group-64 format\n", __func__);
                     GGML_LOG_ERROR("%s: you are probably using the wrong GGUF: use the PQ2_0 version of this model (ggml type id 142) "
@@ -995,24 +1075,32 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 gguf_free(ctx);
                 return nullptr;
             }
-            size_t padded_size = GGML_PAD(ggml_nbytes(&ti.t), ctx->alignment);
-            if (SIZE_MAX - ctx->size < padded_size) {
-                GGML_LOG_ERROR("%s: tensor '%s' size overflow, cannot accumulate size %zu + %zu\n",
-                    __func__, ti.t.name, ctx->size, padded_size);
+            size_t tensor_nbytes = 0;
+            if (!gguf_tensor_nbytes_checked(&ti.t, &tensor_nbytes) ||
+                !gguf_advance_size_checked(tensor_nbytes, ctx->alignment, &ctx->size)) {
+                GGML_LOG_ERROR("%s: tensor '%s' size or aligned data-section offset is not representable\n",
+                    __func__, ti.t.name);
                 gguf_free(ctx);
                 return nullptr;
             }
-            ctx->size += padded_size;
 
             // track the size the data section would have if the Q2_0 tensors used the
             // legacy Prism group-128 layout, which is byte-identical to PQ2_0
             if (ti.t.type == GGML_TYPE_Q2_0) {
                 has_q2_0 = true;
-                const size_t nrows = ggml_nrows(&ti.t);
-                const size_t nbytes_legacy = ggml_row_size(GGML_TYPE_PQ2_0, ti.t.ne[0]) * nrows;
-                size_if_legacy_q2 += GGML_PAD(nbytes_legacy, ctx->alignment);
-            } else {
-                size_if_legacy_q2 += padded_size;
+                size_t nbytes_legacy = 0;
+                if (!gguf_tensor_nbytes_as_type_checked(&ti.t, GGML_TYPE_PQ2_0, &nbytes_legacy)) {
+                    // This is only a best-effort diagnostic for legacy files.
+                    // A valid current Q2_0 tensor may not satisfy the old
+                    // group-128 layout, so that must not reject the GGUF.
+                    legacy_q2_size_ok = false;
+                } else if (legacy_q2_size_ok &&
+                           !gguf_advance_size_checked(nbytes_legacy, ctx->alignment, &size_if_legacy_q2)) {
+                    legacy_q2_size_ok = false;
+                }
+            } else if (legacy_q2_size_ok &&
+                       !gguf_advance_size_checked(tensor_nbytes, ctx->alignment, &size_if_legacy_q2)) {
+                legacy_q2_size_ok = false;
             }
         }
     }
@@ -1051,6 +1139,12 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             }
 
             mem_size = overhead + ctx->size;
+        }
+
+        if (ctx->size > INT64_MAX) {
+            GGML_LOG_ERROR("%s: tensor data section exceeds the GGML tensor dimension range\n", __func__);
+            gguf_free(ctx);
+            return nullptr;
         }
 
         struct ggml_init_params pdata = {
@@ -1614,8 +1708,16 @@ void gguf_add_tensor(
 
     struct gguf_tensor_info ti;
     ti.t = *tensor;
-    ti.offset = ctx->info.empty() ? 0 :
-        ctx->info.back().offset + GGML_PAD(ggml_nbytes(&ctx->info.back().t), ctx->alignment);
+    size_t tensor_nbytes = 0;
+    GGML_ASSERT(gguf_tensor_nbytes_checked(&ti.t, &tensor_nbytes));
+    ti.offset = 0;
+    if (!ctx->info.empty()) {
+        size_t previous_nbytes = 0;
+        size_t next_offset = ctx->info.back().offset;
+        GGML_ASSERT(gguf_tensor_nbytes_checked(&ctx->info.back().t, &previous_nbytes));
+        GGML_ASSERT(gguf_advance_size_checked(previous_nbytes, ctx->alignment, &next_offset));
+        ti.offset = next_offset;
+    }
     ctx->info.push_back(ti);
 }
 
@@ -1625,22 +1727,21 @@ void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggm
         GGML_ABORT("tensor not found: %s", name);
     }
     struct ggml_tensor * tensor = &ctx->info[tensor_id].t;
-    const size_t  type_size = ggml_type_size(type);
-    const int64_t blck_size = ggml_blck_size(type);
-
-    tensor->type = type;
-    GGML_ASSERT(tensor->ne[0] % blck_size == 0 && "tensor row size not divisible by block size of new type");
-
-    tensor->nb[0] = type_size;
-    tensor->nb[1] = tensor->nb[0]*(tensor->ne[0]/blck_size);
-    for (int i = 2; i < GGML_MAX_DIMS; i++) {
-        tensor->nb[i] = tensor->nb[i - 1]*tensor->ne[i - 1];
-    }
+    struct ggml_tensor updated = *tensor;
+    updated.type = type;
+    GGML_ASSERT(gguf_tensor_strides_checked(&updated) && "tensor layout is not representable for new type");
+    size_t updated_nbytes = 0;
+    GGML_ASSERT(gguf_tensor_nbytes_checked(&updated, &updated_nbytes));
+    *tensor = updated;
 
     // update offsets
     const int64_t n_tensors = gguf_get_n_tensors(ctx);
     for (int64_t i = tensor_id + 1; i < n_tensors; ++i) {
-        ctx->info[i].offset = ctx->info[i - 1].offset + GGML_PAD(ggml_nbytes(&ctx->info[i - 1].t), ctx->alignment);
+        size_t previous_nbytes = 0;
+        size_t next_offset = ctx->info[i - 1].offset;
+        GGML_ASSERT(gguf_tensor_nbytes_checked(&ctx->info[i - 1].t, &previous_nbytes));
+        GGML_ASSERT(gguf_advance_size_checked(previous_nbytes, ctx->alignment, &next_offset));
+        ctx->info[i].offset = next_offset;
     }
 }
 

@@ -121,6 +121,14 @@ static size_t tensor_payload_size(
         const enum ggml_type type,
         const std::array<int64_t, GGML_MAX_DIMS> & shape,
         const bool zero_rows = false) {
+    if (ggml_is_indexexec_native_type_internal(type)) {
+        if (zero_rows) {
+            return 0;
+        }
+        size_t nbytes = 0;
+        GGML_ASSERT(ggml_nbytes_indexexec_checked(type, shape.data(), &nbytes));
+        return nbytes;
+    }
     size_t nrows = zero_rows ? 0 : 1;
     for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
         nrows *= size_t(shape[i]);

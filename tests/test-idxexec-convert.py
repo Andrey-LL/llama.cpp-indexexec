@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "gguf-py"))
 try:
     import numpy as np
     from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType as Q
-    from gguf.quants import quantize
+    from gguf.quants import INDEXEXEC_NATIVE_TYPES, quant_shape_to_byte_shape, quantize
 except ImportError as exc:
     print(f"FAIL converter fixture: Python GGUF dependencies unavailable: {exc}", file=sys.stderr)
     raise SystemExit(1)
@@ -161,14 +161,69 @@ def check_group_formats(converter: Path, root: Path) -> None:
         print('PASS exact scale groups',qt.name)
 
 
+def check_python_cpp_python_native_roundtrip(cpp_roundtrip: Path, root: Path) -> None:
+    logical_shape = (2, 33, 256)
+    source = root / "python-native-types.gguf"
+    output = root / "python-native-types-cpp-roundtrip.gguf"
+    writer = GGUFWriter(source, "llama")
+    writer.add_block_count(1)
+    expected: dict[str, tuple[Q, bytes]] = {}
+    for tensor_type in INDEXEXEC_NATIVE_TYPES:
+        byte_count = quant_shape_to_byte_shape(logical_shape, tensor_type)[0]
+        for storage_dtype in (np.uint8, np.int8):
+            name = f"native.{tensor_type.name}.{np.dtype(storage_dtype).name}"
+            if storage_dtype is np.uint8:
+                payload = np.arange(byte_count, dtype=np.uint8)
+            else:
+                payload = (np.arange(byte_count, dtype=np.int16) - 128).astype(np.int8)
+            writer.add_tensor(name, payload, raw_shape=logical_shape, raw_dtype=tensor_type)
+            expected[name] = (tensor_type, payload.tobytes())
+    writer.open_output_file()
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    subprocess.run([str(cpp_roundtrip), "copy", str(source), str(output)], check=True)
+    tensors = {tensor.name: tensor for tensor in GGUFReader(output).tensors}
+    assert tensors.keys() == expected.keys()
+    for name, (tensor_type, payload) in expected.items():
+        tensor = tensors[name]
+        assert tensor.tensor_type == tensor_type
+        assert tuple(tensor.shape.tolist()) == (256, 33, 2)
+        assert tensor.data.nbytes == len(payload)
+        assert tensor.data.tobytes() == payload, name
+    print("PASS Python -> C++ -> Python round-trip for all seven native types, uint8/int8 payloads")
+
+    cpp_output = root / "cpp-native-types.gguf"
+    subprocess.run([str(cpp_roundtrip), "generate", str(cpp_output)], check=True)
+    tensors = {tensor.name: tensor for tensor in GGUFReader(cpp_output).tensors}
+    assert tensors.keys() == expected.keys()
+    cpp_expected = expected.copy()
+    changed_name = "native.IDXEXEC_MASK32.uint8"
+    changed_size = quant_shape_to_byte_shape(logical_shape, Q.IDXEXEC_MASK32_S128)[0]
+    cpp_expected[changed_name] = (
+        Q.IDXEXEC_MASK32_S128,
+        np.arange(changed_size, dtype=np.uint8).tobytes(),
+    )
+    for name, (tensor_type, python_payload) in cpp_expected.items():
+        tensor = tensors[name]
+        assert tensor.tensor_type == tensor_type
+        assert tuple(tensor.shape.tolist()) == (256, 33, 2)
+        assert tensor.data.tobytes() == python_payload, name
+    print("PASS C++ -> Python round-trip for all seven native types, uint8/int8 payloads")
+
+
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: test-idxexec-convert.py CONVERTER", file=sys.stderr)
+    if len(sys.argv) != 3:
+        print("usage: test-idxexec-convert.py CONVERTER CPP_ROUNDTRIP_HELPER", file=sys.stderr)
         return 2
     converter = Path(sys.argv[1]).resolve()
+    cpp_roundtrip = Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory(prefix="idxexec-convert-test-") as temp:
         root = Path(temp)
+        check_python_cpp_python_native_roundtrip(cpp_roundtrip, root)
         source = root / "source.gguf"
         output = root / "mask32.gguf"
         write_fixture(source)

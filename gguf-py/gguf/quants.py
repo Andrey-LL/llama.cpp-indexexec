@@ -10,35 +10,57 @@ from .lazy import LazyNumpyTensor
 
 import numpy as np
 
+INDEXEXEC_NATIVE_TYPES = (
+    GGMLQuantizationType.IDXEXEC_STRUCT32,
+    GGMLQuantizationType.IDXEXEC_MASK32,
+    GGMLQuantizationType.IDXEXEC_MASK32_S64,
+    GGMLQuantizationType.IDXEXEC_MASK32_S128,
+    GGMLQuantizationType.IDXEXEC_MASK32_F32T,
+    GGMLQuantizationType.IDXEXEC_MASK32_S32,
+    GGMLQuantizationType.IDXEXEC_MASK32_S16,
+)
+
+
+def is_indexexec_native_type(quant_type: GGMLQuantizationType) -> bool:
+    return quant_type in INDEXEXEC_NATIVE_TYPES
+
 
 def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
-    if quant_type in (GGMLQuantizationType.IDXEXEC_STRUCT32,
-                      GGMLQuantizationType.IDXEXEC_MASK32,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S64,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S128,
-                      GGMLQuantizationType.IDXEXEC_MASK32_F32T,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S32,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S16):
+    if is_indexexec_native_type(quant_type):
         # These tensors are tiled across output rows, so a partial final tile
         # occupies the same physical size as a full 32-row tile. Return the
         # flattened physical payload shape; the original logical dimensions
         # remain in GGUF tensor metadata.
-        if len(shape) < 1 or any(int(dim) <= 0 for dim in shape):
-            raise ValueError(f"{quant_type.name} requires positive dimensions")
-        k = int(shape[-1])
-        n = int(shape[-2]) if len(shape) >= 2 else 1
+        if not 1 <= len(shape) <= 4:
+            raise ValueError(f"{quant_type.name} requires between one and four dimensions")
+        logical_shape = tuple(int(dim) for dim in shape)
+        if any(dim < 0 or dim > (1 << 63) - 1 for dim in logical_shape):
+            raise ValueError(f"{quant_type.name} dimensions must be in [0, INT64_MAX]")
+        has_empty_axis = any(dim == 0 for dim in logical_shape)
+        elements = 0 if has_empty_axis else 1
+        if not has_empty_axis:
+            for dim in logical_shape:
+                elements *= dim
+                if elements > (1 << 63) - 1:
+                    raise ValueError(f"{quant_type.name} logical element count exceeds INT64_MAX")
+        k = logical_shape[-1]
+        n = logical_shape[-2] if len(logical_shape) >= 2 else 1
         group, type_size = GGML_QUANT_SIZES[quant_type]
         if k % group != 0:
             raise ValueError(f"{quant_type.name} K dimension ({k}) is not a multiple of {group}")
+        if has_empty_axis:
+            return (0,)
         experts = 1
-        expert_dims = shape[:-2] if len(shape) >= 2 else ()
+        expert_dims = logical_shape[:-2] if len(logical_shape) >= 2 else ()
         for dim in expert_dims:
-            experts *= int(dim)
+            experts *= dim
         tiles = (n + 31) // 32
         blocks = k // group
         physical_bytes = experts * tiles * blocks * 32 * type_size
         if quant_type == GGMLQuantizationType.IDXEXEC_MASK32_F32T:
             physical_bytes += 4
+        if physical_bytes > (1 << 64) - 1:
+            raise ValueError(f"{quant_type.name} physical payload exceeds the GGUF size range")
         return (physical_bytes,)
     block_size, type_size = GGML_QUANT_SIZES[quant_type]
     if shape[-1] % block_size != 0:
@@ -47,13 +69,7 @@ def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantization
 
 
 def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
-    if quant_type in (GGMLQuantizationType.IDXEXEC_STRUCT32,
-                      GGMLQuantizationType.IDXEXEC_MASK32,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S64,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S128,
-                      GGMLQuantizationType.IDXEXEC_MASK32_F32T,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S32,
-                      GGMLQuantizationType.IDXEXEC_MASK32_S16):
+    if is_indexexec_native_type(quant_type):
         raise ValueError(
             f"{quant_type.name} is output-tiled; preserve its logical GGUF shape "
             "with GGUFWriter.add_tensor_info and provide the physical byte payload"

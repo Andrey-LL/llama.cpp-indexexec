@@ -2,14 +2,23 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
 #include <random>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#include "gguf.h"
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 using SetRef=void(*)(ggml_backend_t,bool);
 using SetPhase=void(*)(ggml_backend_t,int);
@@ -191,6 +200,20 @@ static void run_native_storage_contracts(ggml_backend_t be) {
             ggml_free(ctx);
         }
 
+        {
+            ggml_init_params ip{}; ip.mem_size = 1 << 20; ip.no_alloc = false;
+            auto *ctx = ggml_init(ip); CHECK(ctx);
+            auto *source = ggml_new_tensor_2d(ctx, test.type, 256, 0);
+            auto *target = ggml_new_tensor_2d(ctx, test.type, 256, 0);
+            auto *copy = ggml_cpy(ctx, source, target);
+            auto *graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, copy);
+            CHECK(ggml_nbytes(source) == 0 && ggml_nbytes(target) == 0);
+            CHECK(ggml_backend_supports_op(be, copy));
+            CHECK(ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS);
+            ggml_free(ctx);
+        }
+
         ggml_init_params ip{}; ip.mem_size = 1 << 20; ip.no_alloc = true;
         auto *ctx = ggml_init(ip); CHECK(ctx);
         auto *source = ggml_new_tensor_2d(ctx, test.type, 256, 33);
@@ -225,7 +248,120 @@ static void run_native_storage_contracts(ggml_backend_t be) {
     }
 }
 
+#if !defined(_WIN32)
+static void expected_abort_handler(int) {
+    _exit(2);
+}
+#endif
+
+static int run_invalid_native_view_copy_child(void) {
+#if !defined(_WIN32)
+    std::signal(SIGABRT, expected_abort_handler);
+#endif
+    ggml_init_params ip{}; ip.mem_size = 1 << 20; ip.no_alloc = false;
+    auto *ctx = ggml_init(ip);
+    if (!ctx) return 1;
+
+    auto *source_owner = ggml_new_tensor_2d(ctx, GGML_TYPE_IDXEXEC_MASK32, 256, 33);
+    auto *target_owner = ggml_new_tensor_2d(ctx, GGML_TYPE_IDXEXEC_MASK32, 256, 33);
+    if (!source_owner || !target_owner) return 1;
+    auto *source_view = ggml_reshape_2d(ctx, source_owner, 768, 11);
+    auto *target_view = ggml_reshape_2d(ctx, target_owner, 768, 11);
+    auto *copy = ggml_cpy(ctx, source_view, target_view);
+    auto *graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, copy);
+
+    // Deliberately bypass ggml_backend_supports_op(): execution itself must
+    // reject a native view whose logical shape has no valid physical layout.
+    const enum ggml_status status = ggml_graph_compute_with_ctx(ctx, graph, 1);
+    ggml_free(ctx);
+    return status == GGML_STATUS_SUCCESS ? 0 : 2;
+}
+
+static void check_direct_invalid_native_view_copy(const char * executable) {
+#if !defined(_WIN32)
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        const struct rlimit no_core = {0, 0};
+        setrlimit(RLIMIT_CORE, &no_core);
+        execl(executable, executable, "--child-invalid-native-view-copy", (char *) nullptr);
+        _exit(127);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) ||
+          (WIFEXITED(status) && WEXITSTATUS(status) == 2));
+    std::printf("PASS direct graph rejects invalid native CPY view\n");
+#else
+    (void) executable;
+    std::printf("SKIP direct graph death test on Windows\n");
+#endif
+}
+
+static void check_gguf_dimension_overflow(void) {
+    struct ggml_tensor tensor{};
+    tensor.ne[0] = INT64_MAX;
+    tensor.ne[1] = 4;
+    tensor.ne[2] = 1;
+    tensor.ne[3] = 1;
+    CHECK(ggml_nelements(&tensor) == -1);
+    CHECK(ggml_nrows(&tensor) == 4);
+
+    std::vector<uint8_t> bytes;
+    auto append_u32 = [&bytes](uint32_t value) {
+        for (int i = 0; i < 4; ++i) bytes.push_back(uint8_t(value >> (8 * i)));
+    };
+    auto append_u64 = [&bytes](uint64_t value) {
+        for (int i = 0; i < 8; ++i) bytes.push_back(uint8_t(value >> (8 * i)));
+    };
+    auto append_string = [&bytes, &append_u64](const char * value) {
+        const size_t size = std::strlen(value);
+        append_u64(size);
+        bytes.insert(bytes.end(), value, value + size);
+    };
+    gguf_init_params params{}; params.no_alloc = true; params.ctx = nullptr;
+    auto make_single_tensor_gguf = [&](uint64_t ne0, uint64_t ne1, enum ggml_type type) {
+        bytes.clear();
+        bytes.insert(bytes.end(), {'G', 'G', 'U', 'F'});
+        append_u32(3); // GGUF v3
+        append_u64(1); // tensor count
+        append_u64(0); // metadata count
+        append_string("boundary");
+        append_u32(2); // dimensions
+        append_u64(ne0);
+        append_u64(ne1);
+        append_u32(type);
+        append_u64(0); // tensor data offset
+        bytes.resize((bytes.size() + 31) & ~size_t(31), 0);
+    };
+
+    // Product overflow must fail before byte-size multiplication.
+    make_single_tensor_gguf(uint64_t(INT64_MAX), 4, GGML_TYPE_F32);
+    CHECK(gguf_init_from_buffer(bytes.data(), bytes.size(), params) == nullptr);
+
+    // This tensor's byte size fits size_t but cannot be rounded up to the
+    // default 32-byte GGUF alignment without overflowing size_t.
+    make_single_tensor_gguf(uint64_t(INT64_MAX), 1, GGML_TYPE_F16);
+    CHECK(gguf_init_from_buffer(bytes.data(), bytes.size(), params) == nullptr);
+
+    ggml_init_params ip{}; ip.mem_size = 1 << 20; ip.no_alloc = false;
+    auto *ctx = ggml_init(ip); CHECK(ctx);
+    auto *empty = ggml_new_tensor_4d(ctx, GGML_TYPE_IDXEXEC_MASK32, 256, 0, INT64_MAX, INT64_MAX);
+    CHECK(empty && ggml_nelements(empty) == 0 && ggml_nbytes(empty) == 0);
+    ggml_free(ctx);
+
+    ip.mem_size = SIZE_MAX;
+    CHECK(ggml_init(ip) == nullptr);
+    std::printf("PASS GGUF rejects shape/alignment overflow; accepts empty native tensor and rejects context alignment overflow\n");
+}
+
 int main(int argc,char **argv){
+    if (argc == 2 && std::strcmp(argv[1], "--child-invalid-native-view-copy") == 0) {
+        return run_invalid_native_view_copy_child();
+    }
+    check_gguf_dimension_overflow();
+    if (argc > 0) check_direct_invalid_native_view_copy(argv[0]);
     const char*name=argc==2?argv[1]:"CPU";CHECK(argc<=2);
     ggml_backend_load_all();
     const bool cpu=std::strcmp(name,"CPU")==0;

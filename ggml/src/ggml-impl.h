@@ -32,6 +32,29 @@ void ggml_print_backtrace(void);
 
 uint64_t ggml_graph_next_uid(void);
 
+bool ggml_is_indexexec_native_type_internal(enum ggml_type type);
+bool ggml_nbytes_indexexec_checked(
+        enum ggml_type type,
+        const int64_t ne[GGML_MAX_DIMS],
+        size_t * result);
+
+static inline bool ggml_checked_mul_size_internal(size_t a, size_t b, size_t * result) {
+    if (b != 0 && a > SIZE_MAX / b) {
+        return false;
+    }
+    *result = a * b;
+    return true;
+}
+
+static inline bool ggml_checked_pad_size_internal(size_t value, size_t alignment, size_t * result) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0 ||
+        value > SIZE_MAX - (alignment - 1)) {
+        return false;
+    }
+    *result = (value + alignment - 1) & ~(alignment - 1);
+    return true;
+}
+
 #ifndef MIN
 #    define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif

@@ -768,6 +768,7 @@ extern "C" {
     GGML_API void    ggml_print_object (const struct ggml_object * obj);
     GGML_API void    ggml_print_objects(const struct ggml_context * ctx);
 
+    // Returns -1 if a dimension is negative or the element count overflows int64_t.
     GGML_API int64_t ggml_nelements (const struct ggml_tensor * tensor);
     GGML_API int64_t ggml_nrows     (const struct ggml_tensor * tensor);
     GGML_API size_t  ggml_nbytes    (const struct ggml_tensor * tensor);

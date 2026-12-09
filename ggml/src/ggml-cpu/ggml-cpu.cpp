@@ -477,7 +477,15 @@ static bool ggml_backend_cpu_indexexec_copy_is_supported(const struct ggml_tenso
         return false;
     }
     const size_t src_bytes = ggml_nbytes(src0);
-    return src_bytes != 0 && ggml_nbytes(op) == src_bytes;
+    const int64_t n_elements = ggml_nelements(src0);
+    if (n_elements < 0 || ggml_nelements(op) != n_elements) {
+        return false;
+    }
+    const size_t dst_bytes = ggml_nbytes(op);
+    if (n_elements == 0) {
+        return src_bytes == 0 && dst_bytes == 0;
+    }
+    return src_bytes != 0 && dst_bytes == src_bytes;
 }
 
 static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
