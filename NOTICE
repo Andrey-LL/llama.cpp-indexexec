@@ -1,0 +1,6 @@
+llama.cpp-indexexec
+Copyright 2026 Andrey-LL
+
+The Apache License 2.0 in this repository applies to original IndexExec-specific runtime integration contributions and project documentation. It does not replace the licenses of inherited llama.cpp, PrismML, GGML, or third-party components.
+
+The exact upstream base revision has not been established; see docs/UPSTREAM.md. The original root GGML MIT license is preserved at licenses/LICENSE-GGML-MIT.txt. Keep AUTHORS, source-file copyright and license notices, and vendored license files.
